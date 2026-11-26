@@ -10,6 +10,7 @@ import { initSurface, renderSurface, renderStatus } from "./ui.js";
 import { disposeRemoteFolderPicker } from "./remote-picker.js";
 import { nativeActions, nativeSignature } from "./native.js";
 import { ProjectIcons, projectIcon } from "./project-icons.js";
+import { FolderIdentity } from "./folder-identity.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -30,6 +31,7 @@ export default class Projects extends View {
     // The always-visible status strip owns actions, not the hideable sidebar.
     // Sidebar and overlays are presentation only, avoiding duplicate consumers.
     if (surface !== "status") return;
+    if (!checking()) this.folders = new FolderIdentity();
     this.sync(cx);
     // A single owner processes project actions; overlays/empty blocks never do.
     cx.spawn(async cx => {
@@ -45,6 +47,7 @@ export default class Projects extends View {
   close() {
     this.closed = true;
     this.icons?.close();
+    this.folders?.close();
     disposeRemoteFolderPicker(this);
   }
 
@@ -54,7 +57,11 @@ export default class Projects extends View {
     // While space.new is in flight, the new space may be visible before its
     // acknowledged ID arrives. Do not accidentally import it as another project.
     if (!this.launching) {
-      const next = adopt(state, spaces(), seeds, shared("space.colors") ?? {});
+      const sp = spaces();
+      if (this.folders && cx) this.folders.refresh(state.projects, sp, machines(), cx);
+      const next = adopt(state, sp, seeds, shared("space.colors") ?? {}, Date.now(),
+        this.folders ? (machine, folder) => this.folders.key(machine, folder) : null,
+        machine => this.folders?.resolving(machine));
       recovered = next.projects.some(p => state.projects.some(old => old.id === p.id && old.pending && !p.pending && old.space !== p.space));
       if (next !== state) { write(next); state = next; }
     }

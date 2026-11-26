@@ -30,7 +30,7 @@ export function nextColor(projects) {
   return PALETTE.reduce((best, color) => count(color) < count(best) ? color : best);
 }
 
-export function adopt(state, sp, seeds = {}, colors = {}, now = Date.now()) {
+export function adopt(state, sp, seeds = {}, colors = {}, now = Date.now(), folders = null, resolving = () => false) {
   // Recover an acknowledged-or-still-finishing native launch after hot reload.
   // Match only a unique new ID against the exact saved request and its baseline.
   let changed = false;
@@ -44,7 +44,9 @@ export function adopt(state, sp, seeds = {}, colors = {}, now = Date.now()) {
       }
       return p; // An acknowledged ID must never fall back to name/cwd guessing.
     }
-    const matches = sp.filter(s => !request.before.includes(s.id) && s.name === request.name && s.folder === request.folder
+    const requestFolder = folders?.(p.machine, request.folder);
+    const matches = sp.filter(s => !request.before.includes(s.id) && s.name === request.name
+      && (s.folder === request.folder || (requestFolder != null && folders(p.machine, s.folder) === requestFolder))
       && (s.machine ?? null) === p.machine && !state.projects.some(other => other.id !== p.id && other.space === s.id));
     if (matches.length === 1) { changed = true; return { ...p, space: matches[0].id, pending: null }; }
     // No timeout-based deletion: an offline/delayed machine can publish this
@@ -55,10 +57,48 @@ export function adopt(state, sp, seeds = {}, colors = {}, now = Date.now()) {
     if (projects.some(p => p.space === s.id) || state.ignored.includes(s.id)) continue;
     if (projects.some(p => p.pending && !p.pending.before.includes(s.id) && p.pending.name === s.name && p.pending.folder === s.folder && p.machine === (s.machine ?? null))) continue;
     const seed = seeds[s.id] ?? {};
-    projects.push({ id: `project:${s.id}`, name: seed.name ?? s.name, folder: seed.folder ?? s.folder,
-      machine: s.machine ?? null, space: s.id, color: colors[s.id] ?? nextColor(projects) });
+    const machine = s.machine ?? null, folder = seed.folder ?? s.folder;
+    // Wait for alias verification before assigning an ID to a newly encountered Space.
+    if (resolving(machine) && validFolder(folder) && projects.some(p => p.machine === machine)
+      && !projects.some(p => p.machine === machine && p.folder === folder)) continue;
+    projects.push({ id: `project:${s.id}`, name: seed.name ?? s.name, folder,
+      machine, space: s.id, color: colors[s.id] ?? nextColor(projects) });
   }
-  const selected = state.selected ?? projects.find(p => sp.some(s => s.id === p.space && s.active))?.id ?? projects[0]?.id ?? null;
+  let selected = state.selected ?? projects.find(p => sp.some(s => s.id === p.space && s.active))?.id ?? projects[0]?.id ?? null;
+  if (folders) {
+    const groups = new Map(), removed = new Set();
+    for (const p of projects) {
+      const key = folders(p.machine, p.folder);
+      if (key == null || !validFolder(p.folder)) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+    const previous = new Set(state.projects.map(p => p.id));
+    const live = new Set(sp.map(s => s.id));
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      // Pending launches and multiple live Spaces are independently reachable.
+      const protectedRows = group.filter(p => p.pending || live.has(p.space));
+      let keeper = protectedRows[0] ?? group.find(p => p.id === selected) ?? group[0];
+      if (protectedRows.length === 1 && !keeper.pending && !previous.has(keeper.id)) {
+        const prior = group.find(p => p.id === selected && previous.has(p.id)) ?? group.find(p => previous.has(p.id));
+        if (prior) {
+          // Keep a stable project ID, root, name and color when a new Space replaces a closed one.
+          const bound = { ...prior, space: keeper.space };
+          projects[projects.indexOf(prior)] = bound;
+          removed.add(keeper.id);
+          if (selected === keeper.id) selected = bound.id;
+          keeper = bound;
+        }
+      }
+      const keep = new Set([keeper.id, ...protectedRows.filter(p => !removed.has(p.id)).map(p => p.id)]);
+      for (const p of group) if (!keep.has(p.id)) {
+        removed.add(p.id);
+        if (selected === p.id) selected = keeper.id;
+      }
+    }
+    if (removed.size) return { ...state, projects: projects.filter(p => !removed.has(p.id)), selected };
+  }
   return !changed && projects.length === state.projects.length && selected === state.selected ? state : { ...state, projects, selected };
 }
 
