@@ -188,16 +188,15 @@ test("project drag rejects cross-machine targets, removed IDs and outside releas
   }
 });
 
-test("removing a mirrored project requires explicit destructive confirmation and closes only its Space", async () => {
+test("removing a mirrored project requires confirmation but preserves every live Space", async () => {
   const f = fixture(state(), [{ ...s(), name: "Project a" }]), jobs = nativeJobs(f);
   await f.panel.act("confirm-remove--a", jobs.context); await jobs.drain();
   const dialog = f.overlays[0].props;
-  assert.match(dialog.detail, /ВСЕ сессии/); assert.equal(dialog.command.name, "trin-projects.remove-native--a");
+  assert.match(dialog.detail, /Сессии продолжат работать/); assert.equal(dialog.command.name, "trin-projects.remove--a");
   assert.equal(f.calls.filter(c => c.exec).length, 0);
-  await assert.rejects(f.panel.act("remove--a", jobs.context));
-  await f.panel.act("remove-native--a", jobs.context); await jobs.drain();
-  const close = f.calls.find(c => c.exec?.[1] === "space.close");
-  assert.deepEqual(JSON.parse(close.exec[2]), { id: "s-a", confirmed: true });
+  await f.panel.act("remove--a", jobs.context); await jobs.drain();
+  assert.equal(f.calls.filter(c => c.exec).length, 0);
+  assert.equal(f.context.spaces().length, 1);
   assert.equal(f.saved.projects.length, 0);
   assert.deepEqual(f.saved.ignored, ["s-a"]);
 });
@@ -208,10 +207,24 @@ test("project registry survives closing every session and changing all terminal 
   assert.equal(adopt(original, [{ ...s(), name: "Other repo", folder: "/elsewhere", branch: "feature" }]), original);
   assert.equal(original.projects[0].folder, "/projects/a");
 });
-test("existing Space IDs are adopted exactly once, preserving confirmed roots and colors", () => {
-  const first = adopt(state([]), [s()], { "s-a": { name: "Stable", folder: "/confirmed" } }, { "s-a": "ansi3" });
-  assert.equal(first.projects[0].name, "Stable"); assert.equal(first.projects[0].folder, "/confirmed"); assert.equal(first.projects[0].color, "ansi3");
-  assert.equal(adopt(first, [s()]), first);
+test("pending launches do not disable deletion or recreate the forgotten project on late acknowledgement", async () => {
+  const project = { ...p(), pending: { at: Date.now(), name: "Project a", folder: "/projects/a", before: [] } };
+  const f = fixture(state([project]));
+  f.panel.launching = "a";
+  await f.panel.act("confirm-remove--a", cx);
+  assert.equal(f.overlays[0].props.command.name, "trin-projects.remove--a");
+  await f.panel.act("remove--a", cx);
+  f.panel.launching = null;
+  f.setSpaces([{ ...s(), id: "late-space", folder: "/projects/a" }]);
+  f.panel.sync(cx);
+  assert.equal(f.saved.projects.length, 0);
+  assert.equal(f.calls.filter(c => c.exec).length, 0);
+});
+test("external Spaces never create projects even with seeds or an empty registry", () => {
+  const first = state([]);
+  assert.equal(adopt(first, [s()], { "s-a": { name: "Stable", folder: "/confirmed" } }, { "s-a": "ansi3" }), first);
+  const registered = state();
+  assert.equal(adopt(registered, [s(), { ...s("tmp"), folder: "/tmp/job" }]), registered);
 });
 test("offline/loading machines never delete project identity or native binding", () => {
   const original = state([p("a", "remote")]);
@@ -384,11 +397,12 @@ test("reload recovery restores selected B natively when late launch A owns the a
   assert.equal(f.calls.find(c => c.name === "space.select").args.id, "s-b");
   assert.equal(f.context.spaces().find(s => s.active).id, "s-b");
 });
-test("unavailable machine blocks launches and destructive project actions", async () => {
+test("unavailable machine blocks launches but never blocks forgetting a project", async () => {
   const f = fixture(); f.setMachines([{ name: null, layout: "unavailable" }]);
   await assert.rejects(f.panel.newTab(), /подключения/);
-  await assert.rejects(f.panel.act("remove--a", cx), /подключения/);
-  assert.equal(f.calls.length, 0);
+  await f.panel.act("remove--a", cx);
+  assert.equal(f.saved.projects.length, 0);
+  assert.equal(f.calls.filter(c => c.exec).length, 0);
 });
 test("selecting an empty project shows its empty workspace, not the previous terminal", () => {
   const f = fixture(state([p(), p("b")]), [s()]); f.panel.select("b");
@@ -433,7 +447,7 @@ test("project picker/menu commands encode IDs without the reserved command argum
 test("project UI uses retained inputs, offline gating, local picker and explicit delete confirmation", () => {
   const ui = source("ui.js") + source("form.js");
   assert.match(ui, /InputState.new/); assert.match(ui, /pickFolder/); assert.match(ui, /confirm-remove/);
-  assert.match(ui, /available && \(!s \|\| shared\("trin\.projects\.native-spaces"\)/); assert.match(ui, /surface !== "empty"/);
+  assert.match(ui, /"Удалить из проектов…"/); assert.match(ui, /surface !== "empty"/);
   assert.doesNotMatch(source("main.js"), /timer\.every|watchFolder|gitTail|git.*status/);
 });
 
@@ -521,7 +535,7 @@ test("mirror-mode form discloses its background shell and the live project remov
   assert.match(text(form.render()), /без OpenCode/);
   const menu = surfaceFixture("menu", "a"); menu.context.shared = () => true; menu.context.live = () => s();
   const remove = byID(menu.render(), "project-menu-remove");
-  assert.match(text(remove), /Удалить проект и Space/);
+  assert.match(text(remove), /Удалить из проектов/);
   remove.handlers.on_click({}, menu.cx);
   assert.deepEqual(menu.commands[0], { action: "confirm-remove", id: "a" });
 });
@@ -530,6 +544,17 @@ test("editing a project changes its fixed name/root but preserves native session
   byID(f.render(), "project-form-save").handlers.on_click({}, f.cx);
   assert.equal(f.saved.projects[0].space, "s-a"); assert.equal(f.saved.projects[0].color, "ansi6");
   assert.equal(f.saved.projects[0].name, "Fixed"); assert.equal(f.saved.projects[0].folder, "/new-root");
+});
+test("delete menu remains clickable with live tabs, pending launches and an offline machine", () => {
+  for (const mirror of [false, true]) {
+    const menu = surfaceFixture("menu", "a");
+    menu.context.shared = () => mirror;
+    menu.context.live = () => s();
+    menu.context.ready = () => false;
+    menu.saved.projects[0].pending = { at: Date.now(), name: "Project a", folder: "/projects/a", before: [] };
+    byID(menu.render(), "project-menu-remove").handlers.on_click({}, menu.cx);
+    assert.deepEqual(menu.commands, [{ action: "confirm-remove", id: "a" }]);
+  }
 });
 test("project form rejects relative and duplicate roots without mutating the registry", () => {
   const f = surfaceFixture("form"); f.view.name.set_value("Duplicate");

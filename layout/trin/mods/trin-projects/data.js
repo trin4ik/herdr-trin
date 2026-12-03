@@ -58,6 +58,11 @@ export function adopt(state, sp, seeds = {}, colors = {}, now = Date.now(), fold
     if (projects.some(p => p.pending && !p.pending.before.includes(s.id) && p.pending.name === s.name && p.pending.folder === s.folder && p.machine === (s.machine ?? null))) continue;
     const seed = seeds[s.id] ?? {};
     const machine = s.machine ?? null, folder = seed.folder ?? s.folder;
+    // Spaces are sessions, not consent to register a project. Only reconnect
+    // an already registered root; unrelated cwd (tmp, worktrees, etc.) stays out.
+    const identity = folders?.(machine, folder);
+    if (!projects.some(p => p.machine === machine && validFolder(p.folder)
+      && (p.folder === folder || (identity != null && folders(machine, p.folder) === identity)))) continue;
     // Wait for alias verification before assigning an ID to a newly encountered Space.
     if (resolving(machine) && validFolder(folder) && projects.some(p => p.machine === machine)
       && !projects.some(p => p.machine === machine && p.folder === folder)) continue;

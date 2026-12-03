@@ -116,7 +116,7 @@ export function renderSurface(view, cx) {
     .child(item("project-menu-edit", "Настройки проекта…", () => overlay("form", { project: p.id })))
     .child(item("project-menu-close", "Закрыть все сессии…", () => run("space.close", { id: s.id }), available && Boolean(s)))
     .child(div().h(1).my(4).bg(t.border))
-    .child(item("project-menu-remove", shared("trin.projects.native-spaces") === true ? "Удалить проект и Space…" : "Удалить пустой проект…",
-      () => command("confirm-remove", p.id), available && (!s || shared("trin.projects.native-spaces") === true) && !p.pending))
+    .child(item("project-menu-remove", "Удалить из проектов…",
+      () => command("confirm-remove", p.id)))
     .child(div().px(10).text_size(11).text_color(t.muted).child(s ? "Закрытие сессий сохраняет проект" : !available ? "Проект сохранён · машина недоступна" : "Нет сессий"));
 }

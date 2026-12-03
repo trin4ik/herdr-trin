@@ -277,21 +277,15 @@ export default class Projects extends View {
       if (p) this.select(p.id);
     } else if (action === "confirm-remove" || action === "remove" || action === "remove-native") {
       const p = state.projects.find(p => p.id === id);
-      const s = liveSpace(p, spaces()), mirrored = shared("trin.projects.native-spaces") === true;
-      if (!p || p.pending || this.launching === id || !machineReady(p, machines()) || (s && (!mirrored || action === "remove"))) throw new Error("Сначала закройте сессии проекта и дождитесь подключения машины.");
+      if (!p) return;
       if (action === "confirm-remove") {
         // Confirmation delegates back to this owner and rechecks live state.
         openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 210, props: { title: `Удалить проект «${p.name}»?`,
-          detail: s ? `Будут закрыты ВСЕ сессии проекта (${s.tabs.length}) и удалён родной Space. Директория и файлы останутся на машине.`
-            : "Директория и файлы останутся на машине. Удаляется только запись в Projects.",
-          command: { name: `trin-projects.${s ? "remove-native" : "remove"}--${encodeURIComponent(id)}` } } });
+          detail: "Удаляется только запись из списка проектов. Сессии продолжат работать; директория и файлы останутся на машине.",
+          command: { name: `trin-projects.remove--${encodeURIComponent(id)}` } } });
       } else {
         this.removing = id;
         try {
-          if (s) {
-            const result = await exec("herdr-app", ["do", "space.close", JSON.stringify({ id: s.id, confirmed: true })]);
-            if (result.code !== 0) throw new Error("Не удалось закрыть Space. Проект не удалён.");
-          }
           if (!this.closed) { write(removeProject(read(), id)); this.select(read().selected); }
         } finally { this.removing = null; }
       }
