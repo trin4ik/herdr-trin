@@ -201,6 +201,7 @@ test("clicking a background session resumes its existing ID on its owning machin
   const { panel, commands, context, spaces } = fixture();
   const calls = [], pending = [];
   spaces.push({ id: "r", name: "Remote", folder: "/fixture", machine: "server", tabs: [] });
+  context.setShared("trin.projects.v1", { selected: "empty", projects: [{ id: "empty", space: null }] });
   context.machines = () => [{ name: "server", layout: "ready" }];
   context.exec = async (_file, [, command, args]) => {
     calls.push([command, JSON.parse(args)]);
@@ -213,6 +214,7 @@ test("clicking a background session resumes its existing ID on its owning machin
   await Promise.all(pending);
   assert.deepEqual(calls, [["tab.new", { space: "r", folder: "/fixture", argv: ["opencode", "--session", "ses_job"], focus: false }]]);
   assert.equal(commands[0].args.id, "resumed");
+  assert.equal(context.shared("trin.projects.external-space"), "r");
 });
 
 test("a completed remote row yields to its opening tab, even if the background snapshot keeps it", async () => {

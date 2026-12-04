@@ -1,4 +1,4 @@
-// Tab context actions retain native tab IDs; new work always uses the project root.
+// Tab context actions retain native tab IDs and the project when one is bound.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, run, spaces, theme, closeOverlay, openOverlay } from "herdr";
@@ -12,7 +12,7 @@ export default class TabMenu extends View {
     return [
       ["Переименовать", () => run("tab.rename", { id: target.id })],
       ["Новая вкладка", () => run(`trin-projects.new-tab${target.project ? "--" + encodeURIComponent(target.project) : ""}`)],
-      ["Запустить агента…", () => openOverlay({ mod: "trin-projects", kind: "dialog", width: 520, height: 390, props: { surface: "agents", project: target.project } })],
+      ...(target.project ? [["Запустить агента…", () => openOverlay({ mod: "trin-projects", kind: "dialog", width: 520, height: 390, props: { surface: "agents", project: target.project } })]] : []),
       [busy ? "Скрыть вкладку" : "Закрыть вкладку", () => {
         if (target.id) run(`trin-tabs.close--${encodeURIComponent(target.id)}`);
       }],

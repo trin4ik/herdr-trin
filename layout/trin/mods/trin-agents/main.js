@@ -124,6 +124,7 @@ export default class Agents extends View {
       if (project && project.id !== registry.selected) setShared("trin.projects.v1", { ...registry, selected: project.id });
       if (existing.pane) run("pane.focus", { pane: existing.pane });
       else if (existing.tab && sp.some(s => s.tabs.some(t => t.id === existing.tab))) run("tab.select", { id: existing.tab });
+      if (existing.space) setShared("trin.projects.external-space", project ? null : existing.space);
       return;
     }
     const { sessionID, folder, machine } = agent;
@@ -140,6 +141,7 @@ export default class Agents extends View {
     const folderOf = s => registry?.projects?.find(p => p.space === s.id)?.folder ?? s.folder;
     const matches = scoped.filter(s => folderOf(s) === folder);
     const space = matches.length === 1 ? matches[0] : null;
+    const external = shared("trin.projects.external-space");
     const target = this.opening.begin(agent.address);
     cx.spawn(async cx => {
       try {
@@ -151,10 +153,13 @@ export default class Agents extends View {
         const reply = JSON.parse(result.stdout);
         if (!reply.tab || reply.error) throw Error("Herdr не подтвердил открытие вкладки.");
         this.opening.acknowledge(target, reply, Date.now());
-        if (this.closed || shared("trin.projects.v1")?.selected !== registry?.selected) return;
-        const state = shared("trin.projects.v1"), project = state?.projects?.find(p => p.space === (reply.space ?? space?.id));
+        if (this.closed || shared("trin.projects.v1")?.selected !== registry?.selected
+          || shared("trin.projects.external-space") !== external) return;
+        const spaceID = reply.space ?? space?.id;
+        const state = shared("trin.projects.v1"), project = state?.projects?.find(p => p.space === spaceID);
         if (project && state.selected !== project.id) setShared("trin.projects.v1", { ...state, selected: project.id });
         run("tab.select", { id: reply.tab });
+        if (spaceID) setShared("trin.projects.external-space", project ? null : spaceID);
         cx.notify();
       } catch {
         this.opening.cancel(agent.address, target);
@@ -378,6 +383,7 @@ export default class Agents extends View {
       if (p && state.selected !== p.id) setShared("trin.projects.v1", { ...state, selected: p.id });
       if (a.pane) run("pane.focus", { pane: a.pane });
       else run("tab.select", { id: a.tab });
+      if (a.space) setShared("trin.projects.external-space", p ? null : a.space);
       if (find(layout(), "session-body")?.active === "hidden-tabs-empty") {
         setShared("trin.sessions.reveal", { id: a.tab, at: Date.now() });
       }

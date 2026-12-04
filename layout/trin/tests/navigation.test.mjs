@@ -62,6 +62,26 @@ const cx = { stop_propagation() {}, notify() {} };
 const tab = id => ({ id, name: id, active: id === "a" });
 const space = (id, machine = null) => ({ id, name: id, machine });
 
+test("tabs render and act on the focused unregistered Space instead of the selected project", () => {
+  const f = fixture("trin-tabs", [
+    { id: "project", active: false, tabs: [tab("project-tab")] },
+    { id: "external", active: true, tabs: [tab("a"), tab("b")] },
+  ]);
+  f.sharedState["trin.projects.v1"] = { selected: "p", projects: [{ id: "p", space: "project" }] };
+  f.sharedState["trin.projects.external-space"] = "external";
+  const view = f.panel.render();
+  assert.ok(find(view, "tab-a"));
+  assert.equal(find(view, "tab-project-tab"), null);
+  find(view, "tab-new").handlers.on_click();
+  find(view, "tab-terminal").handlers.on_click();
+  f.panel.navigate("tab-next");
+  f.panel.closeOrHide();
+  assert.deepEqual(f.commands.map(c => [c.command, c.args?.id]), [
+    ["trin-projects.new-tab", undefined], ["trin-projects.new-terminal", undefined],
+    ["tab.select", "b"], ["tab.close", "a"],
+  ]);
+});
+
 test("drag preview shifts neighbours in both directions and commits only on release", () => {
   const f = fixture("trin-tabs", [{ id: "space", active: true, tabs: [tab("a"), tab("b"), tab("c")] }]);
   find(f.panel.render(), "tab-a").handlers["on_mouse_down:left"]({ click_count: 1, position: { x: 20 }, bounds: { width: 110 } }, cx);

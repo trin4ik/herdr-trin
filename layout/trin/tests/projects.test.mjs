@@ -37,7 +37,7 @@ function fixture(initial = state(), initialSpaces = [s()]) {
   const context = { ...data, ...native, View: class {}, div: element, svg: element, h_flex: element, v_flex: element,
     checking: () => true, image: path => element().asset(path),
     projectIcon: p => sharedValues["trin.project-icons.ready"]?.[JSON.stringify([p.machine ?? null, p.folder])],
-    seeds: {}, shared: key => key === KEY ? saved : sharedValues[key], setShared: (key, value) => { sharedValues[key] = value; }, read: () => saved, write: next => { saved = next; },
+    shared: key => key === KEY ? saved : sharedValues[key], setShared: (key, value) => { sharedValues[key] = value; }, read: () => saved, write: next => { saved = next; },
     props: () => ({}), spaces: () => sp, machines: () => ms, agents: () => [], focused: () => focus,
     theme: () => ({ foreground: "#ffffff", muted: "#999999", dim: "#777777" }), layout: () => tree,
     localStorage: { getItem: () => null, setItem() {} },
@@ -54,7 +54,7 @@ function fixture(initial = state(), initialSpaces = [s()]) {
   };
   vm.runInNewContext(source("main.js").replace(/^import .*;\n/gm, "").replace("export default class", "class") + "\nthis.Panel = Projects;", context);
   const panel = new context.Panel();
-  Object.assign(panel, { closed: false, machineNames: [], machineSignature: JSON.stringify(ms), folded: new Set(), nativeFocus: JSON.stringify([focus.space, focus.tab, focus.pane]) });
+  Object.assign(panel, { closed: false, machineNames: [], machineSignature: JSON.stringify(ms), folded: new Set(), nativeFocus: focus.space });
   return { panel, context, calls, overlays, notices, sharedValues, tree, get saved() { return saved; }, setSpaces: next => { sp = next; }, setMachines: next => { ms = next; }, setFocus: next => { focus = next; } };
 }
 const cx = { notify() {}, stop_propagation() {} };
@@ -220,11 +220,101 @@ test("pending launches do not disable deletion or recreate the forgotten project
   assert.equal(f.saved.projects.length, 0);
   assert.equal(f.calls.filter(c => c.exec).length, 0);
 });
-test("external Spaces never create projects even with seeds or an empty registry", () => {
+test("external Spaces never create projects, including with an empty registry", () => {
   const first = state([]);
-  assert.equal(adopt(first, [s()], { "s-a": { name: "Stable", folder: "/confirmed" } }, { "s-a": "ansi3" }), first);
+  assert.equal(adopt(first, [s()]), first);
   const registered = state();
   assert.equal(adopt(registered, [s(), { ...s("tmp"), folder: "/tmp/job" }]), registered);
+});
+test("focusing an unregistered Space keeps its session open without adding a card", async () => {
+  const f = fixture();
+  f.setSpaces([{ ...s(), active: false }, { ...s("external"), folder: "/projects/a", active: true }]);
+  f.setFocus({ space: "s-external", tab: "t-external", pane: "external-pane" });
+  f.panel.sync(cx);
+  assert.deepEqual(f.saved, state());
+  assert.equal(f.sharedValues["trin.projects.external-space"], "s-external");
+  assert.equal(f.tree.children[0].active, "main");
+  await f.panel.act("split-right", cx);
+  assert.deepEqual(f.calls.map(c => c.name), ["pane.split"]);
+  f.panel.select("a");
+  assert.equal(f.sharedValues["trin.projects.external-space"], null);
+  assert.equal(f.context.focused().space, "s-a");
+});
+test("external tab launches stay in that Space, and an explicit empty project stays selected", async () => {
+  const empty = { ...p("empty"), space: null };
+  const f = fixture(state([p(), empty]));
+  f.setSpaces([{ ...s(), active: false }, { ...s("external"), folder: "/tmp/standalone", active: true }]);
+  f.setFocus({ space: "s-external", tab: "t-external", pane: "external-pane" });
+  const jobs = [], context = { ...cx, spawn: fn => jobs.push(fn(context)) };
+  await f.panel.act("new-terminal", context);
+  await jobs.shift();
+  const create = f.calls.find(c => c.exec?.[1] === "tab.new");
+  assert.deepEqual(JSON.parse(create.exec[2]), { space: "s-external", folder: "/tmp/standalone" });
+  assert.equal(f.saved.projects.length, 2);
+  f.panel.select("empty");
+  f.setFocus({ space: "s-external", tab: "t-external", pane: "another-pane" });
+  f.panel.sync(cx);
+  assert.equal(f.tree.children[0].active, "project-empty");
+});
+test("recovering an unrelated project keeps the focused external session open", () => {
+  const b = { ...p("b"), pending: { at: 1, before: [], name: "launch", folder: "/projects/b" } };
+  const f = fixture(state([p(), b]));
+  const external = { ...s("external"), active: true };
+  f.setSpaces([{ ...s(), active: false }, external, { ...s("recovered"), name: "launch", folder: "/projects/b" }]);
+  f.setFocus({ space: external.id, tab: "t-external", pane: "external-pane" });
+  f.panel.sync(cx);
+  assert.equal(f.saved.projects[1].space, "s-recovered");
+  assert.equal(f.context.focused().space, external.id);
+  assert.equal(f.sharedValues["trin.projects.external-space"], external.id);
+});
+test("a late launch keeps its acknowledged Space and the user's external focus", async () => {
+  const f = fixture(state([{ ...p(), space: null }]), [s()]);
+  let finish;
+  f.context.exec = async (_cmd, args) => {
+    assert.equal(args[1], "space.new");
+    assert.equal(JSON.parse(args[2]).focus, false);
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const launch = f.panel.newTab("a");
+  const external = { ...s("external"), name: "Project a", folder: "/projects/a", active: true };
+  f.setSpaces([{ ...s(), active: false }, external]);
+  f.setFocus({ space: external.id, tab: "t-external", pane: "external-pane" });
+  f.panel.sync(cx);
+  finish({ code: 0, stdout: '{"space":"s-created"}' });
+  await launch;
+  f.panel.sync(cx);
+  assert.equal(f.saved.projects[0].pending.createdSpace, "s-created");
+  assert.equal(data.launchLocked(f.saved.projects[0], f.saved.projects[0].pending.at), true);
+  assert.equal(data.launchLocked(f.saved.projects[0], Number.MAX_SAFE_INTEGER), false);
+  assert.equal(f.saved.projects[0].space, "s-created");
+  f.setSpaces([external, s("created")]);
+  f.panel.sync(cx);
+  assert.equal(f.saved.projects[0].space, "s-created");
+  assert.equal(f.saved.projects[0].pending, null);
+  assert.equal(f.context.focused().space, external.id);
+  assert.equal(f.sharedValues["trin.projects.external-space"], external.id);
+});
+test("publishing the first Space does not cancel an explicit empty project selection", async () => {
+  for (const [publishFirst, closePrevious] of [[true, false], [false, false], [true, true]]) {
+    const f = fixture(state([{ ...p(), space: null }, { ...p("b"), space: null }]), closePrevious ? [s("previous")] : []);
+    let finish;
+    f.context.exec = () => new Promise(resolve => { finish = resolve; });
+    const publish = () => {
+      f.setSpaces([{ ...s("created"), name: "Project a", folder: "/projects/a", active: true }]);
+      f.setFocus({ space: "s-created", tab: "t-created", pane: "pane" });
+      f.panel.sync(cx);
+    };
+    const launch = f.panel.newTab("a");
+    if (closePrevious) f.setSpaces([]);
+    f.panel.select("b");
+    if (publishFirst) publish();
+    finish({ code: 0, stdout: '{"space":"s-created"}' });
+    await launch;
+    if (!publishFirst) publish();
+    assert.equal(f.saved.selected, "b");
+    assert.equal(f.saved.projects[0].pending, null);
+    assert.equal(f.tree.children[0].active, "project-empty");
+  }
 });
 test("offline/loading machines never delete project identity or native binding", () => {
   const original = state([p("a", "remote")]);
@@ -264,7 +354,7 @@ test("an empty project launches once through acknowledged CLI IDs without a dumm
   const f = fixture(state(), []); await f.panel.newTab();
   const args = f.calls.find(c => c.exec).exec;
   assert.equal(args[1], "space.new");
-  assert.deepEqual(JSON.parse(args[2]), { name: "Project a", folder: "/projects/a", machine: "", argv: ["opencode", "--auto"] });
+  assert.deepEqual(JSON.parse(args[2]), { name: "Project a", folder: "/projects/a", machine: "", argv: ["opencode", "--auto"], focus: false });
   assert.equal(f.saved.projects[0].space, "created");
   assert.equal(f.saved.projects.length, 1);
 });
@@ -366,17 +456,17 @@ test("close cleanup rejects late registry writes", async () => {
 test("reload recovers a unique in-flight native launch without changing permanent project identity", () => {
   const original = state([{ ...p(), pending: { at: 1000, before: ["older"], name: "Original request", folder: "/requested" } }]);
   const native = { ...s(), id: "created", name: "Original request", folder: "/requested" };
-  const recovered = adopt(original, [native], {}, {}, 2000);
+  const recovered = adopt(original, [native]);
   assert.equal(recovered.projects.length, 1); assert.equal(recovered.projects[0].id, "a");
   assert.equal(recovered.projects[0].folder, "/projects/a"); assert.equal(recovered.projects[0].space, "created"); assert.equal(recovered.projects[0].pending, null);
 });
 test("reload never guesses an ambiguous launch; bounded lock does not expire durable recovery", () => {
   const original = state([{ ...p(), pending: { at: 1000, before: [], name: "Request", folder: "/requested" } }]);
   const natives = ["x", "y"].map(id => ({ ...s(), id, name: "Request", folder: "/requested" }));
-  assert.equal(adopt(original, natives, {}, {}, 2000), original);
-  const expired = adopt(original, [], {}, {}, 37000);
+  assert.equal(adopt(original, natives), original);
+  const expired = adopt(original, []);
   assert.equal(expired, original); assert.equal(data.launchLocked(original.projects[0], 37000), false);
-  const recovered = adopt(expired, [natives[0]], {}, {}, 500000);
+  const recovered = adopt(expired, [natives[0]]);
   assert.equal(recovered.projects[0].space, "x"); assert.equal(recovered.projects.length, 1);
 });
 test("a failed CLI acknowledgement keeps durable correlation across an offline interval", async () => {
@@ -451,8 +541,14 @@ test("project UI uses retained inputs, offline gating, local picker and explicit
   assert.doesNotMatch(source("main.js"), /timer\.every|watchFolder|gitTail|git.*status/);
 });
 
-test("late agent discovery after close or changing project cannot start a session", async () => {
-  for (const abandon of [f => f.panel.close(), f => f.panel.select("b")]) {
+test("late agent discovery after close or changing workspace cannot start a session", async () => {
+  const external = f => {
+    f.setSpaces([{ ...s("external"), active: true }]);
+    f.setFocus({ space: "s-external" });
+    f.panel.sync(cx);
+    assert.equal(f.saved.selected, "a");
+  };
+  for (const abandon of [f => f.panel.close(), f => f.panel.select("b"), external]) {
     const f = fixture(state([p(), p("b")]), []); let finish;
     f.context.knownAgents = () => new Promise(resolve => { finish = resolve; });
     const jobs = [], context = { ...cx, spawn: fn => { jobs.push(fn(context)); } };

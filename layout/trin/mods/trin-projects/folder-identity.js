@@ -19,8 +19,9 @@ export class FolderIdentity {
   refresh(projects, spaces, machines, cx) {
     const ready = new Set(machines.filter(m => m.layout === "ready").map(m => m.name ?? null));
     const paths = new Map([...ready].map(m => [m, new Set()]));
-    for (const { machine, folder } of [...projects, ...spaces]) {
+    for (const { machine, folder, pending } of [...projects, ...spaces]) {
       if (validFolder(folder)) paths.get(machine ?? null)?.add(folder);
+      if (validFolder(pending?.folder)) paths.get(machine ?? null)?.add(pending.folder);
     }
     for (const machine of this.machines.keys()) if (!ready.has(machine)) this.machines.delete(machine);
     for (const [machine, folders] of paths) {

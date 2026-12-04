@@ -43,10 +43,16 @@ export default class Tabs extends View {
     return (space?.tabs ?? []).filter(t => !t.settled && !mirrors.has(t.id));
   }
 
+  workspaceSpace(list, state) {
+    if (!state) return list.find(s => s.active);
+    const external = shared("trin.projects.external-space");
+    const selected = state.projects?.find(p => p.id === state.selected);
+    return list.find(s => s.active && s.id === external) ?? list.find(s => s.id === selected?.space);
+  }
+
   navigate(command) {
     const list = spaces(), state = shared("trin.projects.v1");
-    const project = state?.projects?.find(p => p.id === state.selected);
-    const space = state ? list.find(s => s.id === project?.space) : list.find(s => s.active);
+    const space = this.workspaceSpace(list, state);
     if (!space) return;
     const shown = this.visible(space), current = shown.findIndex(t => t.active);
     if (!shown.length) return;
@@ -59,8 +65,8 @@ export default class Tabs extends View {
 
   closeOrHide(id) {
     const list = spaces();
-    const state = shared("trin.projects.v1"), selected = state?.projects?.find(p => p.id === state.selected);
-    const space = state ? list.find(s => s.active && s.id === selected?.space) : list.find(s => s.active);
+    const state = shared("trin.projects.v1"), workspace = this.workspaceSpace(list, state);
+    const space = workspace?.active ? workspace : null;
     const tab = id ? (state ? space?.tabs : list.flatMap(s => s.tabs))?.find(t => t.id === id)
       : space?.tabs.find(t => t.active);
     if (!tab || tab.settled || this.mirrors(list).has(tab.id)) return;
@@ -164,8 +170,9 @@ export default class Tabs extends View {
         .child(div().child("Выберите сессию слева или откройте новую вкладку."));
     }
     const projects = shared("trin.projects.v1");
-    const project = projects?.projects?.find(p => p.id === projects.selected);
-    const space = projects ? spaces().find(s => s.id === project?.space) : spaces().find(p => p.active);
+    const space = this.workspaceSpace(spaces(), projects);
+    const selected = projects?.projects?.find(p => p.id === projects.selected);
+    const project = space && space.id !== selected?.space ? null : selected;
     const ps = panes(), titles = shared("trin.sessions.titles") ?? {};
     const live = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const mirrors = mirrorTabs(spaces(), ps, live, titles);
