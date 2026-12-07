@@ -24,7 +24,9 @@ class FakeAPI:
 
     def get(self, path, **query):
         if path == "/api/session":
-            return {"data": [s for s in self.sessions.values() if query.get("search", "") in s.get("title", "")]}
+            return {"data": [s for s in self.sessions.values() if query.get("search", "") in s.get("title", "")
+                             and (query.get("archived") is None
+                                  or (s.get("time", {}).get("archived") is not None) == (query["archived"] == "true"))]}
         if path == "/api/session/active":
             return {"data": self.active}
         if path.startswith("/api/session/"):
@@ -75,6 +77,66 @@ class TransportTests(unittest.TestCase):
 class ActivityTests(unittest.TestCase):
     def result(self, api):
         return activity.collect(api, [TARGET])["t1"]
+
+    def test_archive_mode_includes_only_root_archives_with_recent_activity(self):
+        now = int(activity.time.time() * 1000)
+        finished = {**session("ses_finished"), "time": {"archived": now - 1000, "idle": now - 500}}
+        busy = {**session("ses_busy"), "time": {"archived": now - 2000, "busy": now - 1500}}
+        child = {**session("ses_child", parent="ses_busy"), "time": {"archived": now - 3000}}
+        old = {**session("ses_old"), "time": {"created": now - activity.ARCHIVE_WINDOW_MS, "archived": now, "viewed": now}}
+        api = FakeAPI([finished, busy, child, old, session("ses_work")], ["ses_busy", "ses_child", "ses_work"])
+        self.assertEqual([r["sessionID"] for r in activity.collect_panel(api, [])[1]], ["ses_work"])
+        with patch.object(activity, "session_metrics", return_value={"contextTokens": 1234, "durationMs": 5000,
+                                                                      "durationReady": True}) as metrics:
+            rows = {r["sessionID"]: r for r in activity.collect_panel(api, [], True)[1]}
+        self.assertEqual(set(rows), {"ses_finished", "ses_busy", "ses_work"})
+        self.assertEqual(rows["ses_finished"]["status"], "idle")
+        self.assertEqual(rows["ses_finished"]["meta"]["contextTokens"], 1234)
+        self.assertEqual(rows["ses_finished"]["meta"]["durationMs"], 5000)
+        self.assertEqual(metrics.call_count, 2)
+        self.assertEqual(rows["ses_busy"]["status"], "working")
+        self.assertNotIn("archivedAt", rows["ses_work"])
+
+    def test_archive_metrics_keep_deferred_invalidations_for_the_next_batch(self):
+        sessions = {f"ses_{i}": session(f"ses_{i}") for i in range(7)}
+        api = FakeAPI(sessions.values())
+        rows = lambda: [{"sessionID": sid, "archivedAt": 1, "status": "idle", "meta": {}} for sid in sessions]
+        with patch.object(activity, "session_metrics", return_value={"durationReady": True}) as metrics:
+            activity.archive_metrics(api, rows(), sessions)
+            activity.archive_metrics(api, rows(), sessions)
+            self.assertEqual(metrics.call_count, 7)
+            api.dirty_sessions = set(sessions)
+            activity.archive_metrics(api, rows(), sessions)
+            self.assertEqual(metrics.call_count, 13)
+            api.dirty_sessions.clear()
+            activity.archive_metrics(api, rows(), sessions)
+            self.assertEqual(metrics.call_count, 14)
+
+    def test_archive_retries_failed_context_limit_without_retrying_a_known_missing_limit(self):
+        sessions = {"ses_1": {**session("ses_1"), "model": {"id": "test", "providerID": "fixture"}}}
+        api = FakeAPI(sessions.values())
+        rows = [{"sessionID": "ses_1", "archivedAt": 1, "status": "idle", "meta": {}}]
+        for limit in (1000, None):
+            with self.subTest(limit=limit):
+                api.archive_metrics_cache = {}
+                catalog = MagicMock(side_effect=[activity.Unavailable(), {"data": [
+                    {"id": "test", "providerID": "fixture", "limit": {"context": limit}},
+                ]}])
+                with patch.object(api, "get", side_effect=lambda path, **_: catalog()
+                                  if path == "/api/model" else {"data": []}), \
+                        patch.object(activity.time, "time") as clock:
+                    clock.return_value = 100
+                    activity.archive_metrics(api, rows, sessions)
+                    self.assertTrue(rows[0]["meta"]["contextLimitUnavailable"])
+                    clock.return_value += 1
+                    activity.archive_metrics(api, rows, sessions)
+                    self.assertEqual(catalog.call_count, 1)
+                    clock.return_value += activity.ARCHIVE_LIMIT_RETRY_SECONDS
+                    activity.archive_metrics(api, rows, sessions)
+                    self.assertEqual(rows[0]["meta"]["contextLimit"], limit)
+                    clock.return_value += activity.ARCHIVE_LIMIT_RETRY_SECONDS
+                    activity.archive_metrics(api, rows, sessions)
+                    self.assertEqual(catalog.call_count, 2)
 
     def test_idle_root_can_have_a_running_shell(self):
         info = self.result(FakeAPI([session("root")], shells={"/project": [shell("s1", "root")]}))

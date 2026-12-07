@@ -197,6 +197,68 @@ test("background rows can be opened, without fabricated terminal navigation entr
   assert.deepEqual(commands, []);
 });
 
+test("the archive switch replaces working rows, opens archive entries and leaves native order alone", () => {
+  const { panel, context } = fixture();
+  const archive = { address: "opencode-session:/ses_archive", sessionID: "ses_archive", background: true,
+     archivedAt: 0, title: "Archived result", status: "done", meta: { contextTokens: 12345 } };
+  panel.activity.backgroundRows = archived => archived ? [archive] : [];
+  panel.activity.canOpenArchive = row => Boolean(row.archiveIdentity);
+  const opened = [];
+  panel.openBackground = row => opened.push(row.sessionID);
+  context.layout = () => ({ id: "sidebar", size: { px: 268 } });
+  let root = panel.render();
+  assert.ok(byID(root, "ag-t0"));
+  assert.equal(byID(root, `ag-${archive.address}`), undefined);
+  const order = Array.from(context.order);
+  byID(root, "sessions-show-background").handlers.on_click({}, cx);
+  assert.equal(panel.activity.includeArchived, true);
+  root = panel.render();
+  assert.equal(byID(root, "ag-t0"), undefined);
+  assert.equal(byID(root, `ag-${archive.address}`).handlers.on_click, undefined);
+  archive.archiveIdentity = "fixture-service";
+  const row = byID(panel.render(), `ag-${archive.address}`);
+  assert.ok(byID(row, `agent-${archive.address}-context`));
+  assert.ok(byID(row, `agent-${archive.address}-time`));
+  assert.doesNotMatch(text(row), /В фоне/);
+  assert.equal(row.attrs.bg, undefined);
+  row.handlers.on_click({}, cx);
+  assert.deepEqual(opened, ["ses_archive"]);
+  assert.deepEqual(Array.from(context.order), order);
+  context.layout = () => ({ id: "sidebar", size: { px: 44 } });
+  byID(panel.render(), "sessions-switch-mode").handlers.on_click({}, cx);
+  assert.equal(panel.activity.includeArchived, false);
+  assert.ok(byID(panel.render(), "ag-t0"));
+});
+
+test("archive launch awaits fresh confirmation and releases its lock on rejection", async () => {
+  const { panel, commands, context, spaces } = fixture();
+  panel.render();
+  const jobs = [];
+  const ctx = { ...cx, spawn: fn => jobs.push(fn(ctx)) };
+  const row = { address: "opencode-session:peer/ses_job", sessionID: "ses_job", folder: "/fixture", machine: "peer",
+    archivedAt: 1, archiveIdentity: "fixture-service" };
+  spaces.push({ id: "remote", machine: "peer", folder: "/fixture", tabs: [{ id: "previous" }] });
+  panel.opening.pending.set(row.address, { tab: "previous" });
+  context.machines = () => [{ name: "peer", layout: "ready" }];
+  context.notify = () => {};
+  panel.activity.canOpenArchive = () => true;
+  let confirmed = false, checks = 0, launches = 0;
+  panel.activity.confirmArchive = async () => { checks++; return confirmed; };
+  context.exec = async () => { launches++; return { code: 0, stdout: '{"space":"remote","tab":"reopened"}' }; };
+  panel.openBackground(row, ctx);
+  panel.openBackground(row, ctx);
+  await Promise.all(jobs);
+  assert.equal(checks, 1);
+  assert.equal(launches, 0);
+  assert.deepEqual(commands, [], "a failed confirmation cannot focus an existing tab either");
+  panel.opening.pending.delete(row.address);
+  confirmed = true;
+  panel.openBackground(row, ctx);
+  await Promise.all(jobs);
+  assert.equal(checks, 2);
+  assert.equal(launches, 1);
+});
+
 test("clicking a background session resumes its existing ID on its owning machine, with duplicate clicks locked", async () => {
   const { panel, commands, context, spaces } = fixture();
   const calls = [], pending = [];
@@ -270,6 +332,7 @@ test("background click reads new attachments before render, and late acknowledge
   const { panel, agents, spaces, context, commands } = fixture();
   const remote = { id: "other", machine: "peer", folder: "/other", active: true, tabs: [{ id: "open" }] };
   spaces.push(remote);
+  context.layout = () => ({ id: "session-body", active: "hidden-tabs-empty" });
   context.machines = () => [{ name: "peer", layout: "ready" }];
   const registry = { selected: "other", projects: [{ id: "other", space: "other", machine: "peer", folder: "/other" }] };
   context.setShared("trin.projects.v1", registry);
@@ -278,6 +341,7 @@ test("background click reads new attachments before render, and late acknowledge
   agents.push({ ...agents[0], address: "new", pane: "new-pane", space: "other", tab: "open", report, records: { ses_remote: report } });
   panel.openBackground(task, cx);
   assert.equal(commands.at(-1).args.pane, "new-pane");
+  assert.equal(context.shared("trin.sessions.reveal").id, "open");
   agents.pop();
   const jobs = [], calls = [];
   let reply;

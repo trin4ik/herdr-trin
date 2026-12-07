@@ -18,6 +18,8 @@ import urllib.error
 
 RECENT_SESSION_LIMIT = 50
 RECENT_SESSION_WINDOW_MS = 60 * 60 * 1000
+ARCHIVE_WINDOW_MS = 24 * RECENT_SESSION_WINDOW_MS
+ARCHIVE_LIMIT_RETRY_SECONDS = 15
 
 
 class Unavailable(Exception):
@@ -220,6 +222,8 @@ def context_message(api, session, latest_model=None):
 def context_limit(api, session, model, cache):
     # Model limits can differ by location/provider configuration. Only export
     # the numeric limit, never model settings, headers or credentials.
+    if not model.get("id"):
+        return None
     directory = (session.get("location") or {}).get("directory")
     if directory not in cache:
         try:
@@ -227,7 +231,9 @@ def context_limit(api, session, model, cache):
             items = api.get("/api/model", **query)["data"]
             cache[directory] = {(m.get("providerID"), m.get("id")): (m.get("limit") or {}).get("context") for m in items}
         except Exception:
-            cache[directory] = {}
+            cache[directory] = None
+    if cache[directory] is None:
+        raise Unavailable()
     value = cache[directory].get((model.get("providerID"), model.get("id")))
     return value if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else None
 
@@ -268,7 +274,11 @@ def session_metrics(api, session, target, running, model_cache=None):
     result.update(listed_model(model, latest_model))
     result["contextModelID"] = context_model.get("id")
     result["contextProviderID"] = context_model.get("providerID")
-    result["contextLimit"] = context_limit(api, session, context_model, model_cache if model_cache is not None else {})
+    try:
+        result["contextLimit"] = context_limit(api, session, context_model, model_cache if model_cache is not None else {})
+    except Unavailable:
+        result["contextLimit"] = None
+        result["contextLimitUnavailable"] = True
     previous = target.get("durationState")
     try:
         if reusable and not running and previous and previous.get("ready") and not previous.get("pending"):
@@ -401,7 +411,7 @@ def recent_sessions(api, now):
         api.deadline = deadline
 
 
-def collect_panel(api, targets):
+def collect_panel(api, targets, include_archived=False):
     """The same active snapshot feeds terminal metrics and discovery."""
     active = active_sessions(api)
     cache = {}
@@ -429,18 +439,44 @@ def collect_panel(api, targets):
                     cache[sid] = item
         finally:
             api.deadline = deadline
-    for item in recent_sessions(api, int(time.time() * 1000)):
+    now = int(time.time() * 1000)
+    for item in recent_sessions(api, now):
         cache.setdefault(item["id"], item)
+    archived_history = set()
+    if include_archived:
+        api.archive_available = False
+        deadline = api.deadline
+        api.deadline = min(deadline, time.monotonic() + 1)
+        try:
+            items = api.get("/api/session", parentID="null", archived="true",
+                            order="desc", limit=str(RECENT_SESSION_LIMIT))["data"]
+            for item in items[:RECENT_SESSION_LIMIT]:
+                cache.setdefault(item["id"], item)
+                archived_history.add(item["id"])
+            api.archive_available = True
+        except Exception:
+            # A history read must not interrupt active-session discovery.
+            pass
+        finally:
+            api.deadline = deadline
     background = []
     for sid, item in cache.items():
-        if not sid.startswith("ses") or hidden_session(item):
-            continue
         stamps = item.get("time") or {}
-        status = "working" if sid in running_ids else "done" if item.get("outcome") or stamps.get("idle") else "idle"
+        archived_at = stamps.get("archived")
+        if not sid.startswith("ses") or item.get("parentID") or (archived_at is not None and not include_archived):
+            continue
+        archive_activity = None
+        if archived_at is not None:
+            archive_activity = max(stamps.get(key) or 0 for key in ("created", "busy", "idle"))
+            if not 0 <= now - archive_activity < ARCHIVE_WINDOW_MS:
+                continue
+        status = "working" if sid in running_ids else "done" if archived_at is None and (item.get("outcome") or stamps.get("idle")) else "idle"
         background.append({
             "sessionID": sid, "title": item.get("title") or "OpenCode",
             "folder": (item.get("location") or {}).get("directory"),
             "status": status, "meta": listed_model(read_model(item.get("model"))),
+            **({"archivedAt": archived_at, "archiveAgeMs": now - archive_activity,
+                "archiveListed": sid in archived_history} if archived_at is not None else {}),
         })
     snapshot = {}
     if targets:
@@ -460,7 +496,7 @@ def collect_panel(api, targets):
             known = attached.get(row["sessionID"])
             if known and known.get("modelID"):
                 row["meta"] = {key: known.get(key) for key in ("modelID", "providerID", "variant", "modelFromHistory")}
-            elif not known and row["status"] != "idle" and not cache[row["sessionID"]].get("revert"):
+            elif not known and "archivedAt" not in row and row["status"] != "idle" and not cache[row["sessionID"]].get("revert"):
                 unresolved.append(row)
     if unresolved:
         deadline = api.deadline
@@ -474,7 +510,68 @@ def collect_panel(api, targets):
                         row["meta"] = listed_model(None, model)
         finally:
             api.deadline = deadline
+    if include_archived:
+        archive_metrics(api, background, cache)
     return snapshot, background
+
+
+def archive_metrics(api, rows, sessions):
+    """Reuse the foreground counters, updating at most six archive rows per snapshot."""
+    previous = getattr(api, "archive_metrics_cache", {})
+    dirty = getattr(api, "dirty_sessions", set())
+    entries = {}
+    pending = []
+    for row in rows:
+        if "archivedAt" not in row:
+            continue
+        sid = row["sessionID"]
+        session = sessions[sid]
+        stamps = session.get("time") or {}
+        version = hashlib.sha256(json.dumps([
+            [stamps.get(key) for key in ("updated", "busy", "idle")],
+            session.get("model"), session.get("tokens"), session.get("revert"), row["status"],
+        ], sort_keys=True).encode()).hexdigest()
+        entry = previous.get(sid, {})
+        if sid in dirty:
+            entry = {**entry, "dirty": True}
+        meta = entry.get("meta")
+        if entry:
+            entries[sid] = entry
+        if meta:
+            row["meta"] = {**row["meta"], **{key: value for key, value in meta.items()
+                                             if key not in ("metricsCache", "durationState")}}
+        if (entry.get("version") != version or entry.get("dirty")
+                or not (meta and meta.get("durationReady") and "contextError" not in meta)
+                or (meta.get("contextLimitUnavailable") and time.time() - entry["at"] >= ARCHIVE_LIMIT_RETRY_SECONDS)):
+            pending.append((entry.get("at", 0), version, row))
+    pending.sort(key=lambda item: item[0])
+
+    def update(item):
+        _, version, row = item
+        sid = row["sessionID"]
+        entry = entries.get(sid, {})
+        old = entry.get("meta") or {}
+        if entry.get("dirty"):
+            old = {key: value for key, value in old.items() if key != "metricsCache"}
+        meta = session_metrics(api, sessions[sid], old, row["status"] == "working")
+        for key in ("totalTokens", "usage"):
+            meta.pop(key, None)
+        duration = meta.get("durationState")
+        if duration and len(duration["pending"]) > 4:
+            duration["pending"] = dict(list(duration["pending"].items())[-4:])
+        entries[sid] = {"version": version, "meta": meta, "at": time.time()}
+        row["meta"] = {**row["meta"], **{key: value for key, value in meta.items()
+                                         if key not in ("metricsCache", "durationState")}}
+
+    deadline = api.deadline
+    try:
+        if pending and deadline - time.monotonic() > 3:
+            api.deadline = min(deadline, time.monotonic() + 4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(update, pending[:6]))
+    finally:
+        api.deadline = deadline
+    api.archive_metrics_cache = entries
 
 
 def collect(api, targets, *, active=None, cache=None, output=None):
@@ -588,6 +685,21 @@ def collect(api, targets, *, active=None, cache=None, output=None):
 
 
 def main():
+    if sys.argv[1] == "--check-archive":
+        _, _, identity, sid, folder = sys.argv
+        try:
+            api = API()
+            if api.identity == identity:
+                session = api.get("/api/session/" + urllib.parse.quote(sid, safe=""))["data"]
+                if (session["id"] == sid and not session.get("parentID")
+                        and (session.get("time") or {}).get("archived") is not None
+                        and (session.get("location") or {}).get("directory") == folder):
+                    print("true")
+                    return
+        except Exception:
+            pass
+        print("false")
+        return
     targets = json.loads(sys.argv[1])
     try:
         result = collect(API(), targets)

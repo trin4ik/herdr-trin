@@ -1,6 +1,7 @@
 import { agents, terminals, panes, spaces, machines, exec, readTextFile, appHome } from "herdr";
 import { attachedAgents, isOpenCode, serviceProbe, sessionAddress, terminalLaunch, terminalReportAdvanced, terminalReportVersion, terminalSessionID, validID } from "./identity.js";
 
+const ARCHIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const captionOf = title => (title ?? "").replace(/^(?:OC|OpenCode)\s*\|\s*/, "").trim();
 const sameCaption = (caption, title) => Boolean(caption && title && (caption === title ||
   (caption.endsWith("…") && caption.length >= 17 && title.startsWith(caption.slice(0, -1).trimEnd()))));
@@ -16,6 +17,8 @@ export class ActivityMonitor {
     this.targetKeys = new Map();
     this.desiredKeys = new Map();
     this.background = new Map();
+    this.archives = new Map();
+    this.includeArchived = false;
     this.verifiedResumes = new Map();
     this.explicitClients = new Map(Object.entries(titles).filter(([, item]) =>
       (item?.requiresProbe || validID(item?.retiredReport) || validID(item?.lastReport)) && Number.isFinite(item.created) && Object.hasOwn(item, "machine"))
@@ -78,8 +81,17 @@ export class ActivityMonitor {
       const presentationKey = this.presentationKey(a, terminal, machine);
       const hint = this.presentationHints.get(a.address);
       const client = this.explicitClient(a);
+      // Older reports may never advance when a new client reopens the same
+      // session. The current launch can still authorize a caption lookup for
+      // display; it cannot turn that report into a verified session binding.
+      const report = terminal.report ?? terminal.status;
+      const noRecords = !Object.keys(terminal.records ?? {}).length;
+      const canLookupCaption = (probe || launch?.server === null)
+        && report?.app === "opencode"
+        && (report.title ? sameCaption(captionOf(a.title), captionOf(report.title)) : noRecords && captionOf(a.title))
+        && (noRecords || terminalSessionID(terminal) === client?.retiredReport);
       const blockedClient = (client?.requiresProbe && !probe)
-        || (client?.retiredReport && !idToVerify && !sessionID);
+        || (client?.retiredReport && !idToVerify && !sessionID && !canLookupCaption);
       const sameProcess = previous?.presentationKey === presentationKey;
       const reusable = sameProcess && (sessionID ? previous?.sessionID === sessionID : previous?.title === a.title);
       const target = {
@@ -110,9 +122,10 @@ export class ActivityMonitor {
       this.reconnectTimers.delete(machine);
     }
     const previousDesired = this.desiredKeys;
+    const includeArchived = this.includeArchived;
     this.desiredKeys = new Map([...groups].map(([machine, targets]) => {
-      const signature = JSON.stringify(targets.map(({ address, title, cwd, sessionID, resumeProbe, serviceKey, foreignService, presentationKey, presentationID }) =>
-        [address, title, cwd, sessionID, resumeProbe, serviceKey, foreignService, presentationKey, presentationID]));
+      const signature = JSON.stringify([includeArchived, targets.map(({ address, title, cwd, sessionID, resumeProbe, serviceKey, foreignService, presentationKey, presentationID }) =>
+        [address, title, cwd, sessionID, resumeProbe, serviceKey, foreignService, presentationKey, presentationID])]);
       const previous = previousDesired.get(machine);
       // Object identity is the generation: A → B → A must retire the first
       // request for A even if B never got a chance to start its own request.
@@ -120,6 +133,17 @@ export class ActivityMonitor {
     }));
     for (const machine of this.background.keys()) if (!groups.has(machine)) {
       this.background.delete(machine);
+      cx.notify();
+    }
+    for (const machine of this.archives.keys()) if (!groups.has(machine)) {
+      this.archives.delete(machine);
+      cx.notify();
+    }
+    for (const [machine, archive] of this.archives) {
+      const current = row => row.archiveExpiresAt > Date.now();
+      const rows = archive.rows.filter(current);
+      if (rows.length === archive.rows.length) continue;
+      this.archives.set(machine, { ...archive, rows, history: archive.history.filter(current) });
       cx.notify();
     }
     for (const [machine, targets] of groups) {
@@ -155,6 +179,8 @@ export class ActivityMonitor {
         const next = {};
         let connected = false;
         let background = [];
+        let archiveAvailable = false;
+        let archiveIdentity = null;
         try {
           this.scriptPromise ??= readTextFile(`${appHome()}/mods/trin-agents/activity.py`).catch(() => null);
           const script = await this.scriptPromise;
@@ -172,13 +198,15 @@ export class ActivityMonitor {
           // copying. The bridge itself is a separate, testable source file.
           const code = `import types,sys\nm=types.ModuleType("trin_activity")\nsys.modules[m.__name__]=m\nexec(${JSON.stringify(script)},m.__dict__)\n` + bridge;
           const args = [JSON.stringify(targets.map(({ serviceKey, presentationKey, ...target }) => target)), JSON.stringify(this.bridgeKeys.get(machine) ?? null),
-            JSON.stringify(this.bridgeStates.get(machine) ?? {})];
+            JSON.stringify(this.bridgeStates.get(machine) ?? {}), String(includeArchived)];
           const result = await exec("python3", ["-c", code, ...args], { on: machine, timeout: 27000 });
           if (result.code !== 0) throw new Error("Task reader failed");
           const payload = JSON.parse(result.stdout);
           const response = payload.snapshot;
           connected = payload.connected === true;
           background = payload.background ?? [];
+          archiveAvailable = payload.archiveAvailable === true;
+          archiveIdentity = payload.serviceIdentity ?? null;
           if (current()) {
             this.bridgeKeys.set(machine, payload.key);
             if (connected && payload.state) this.bridgeStates.set(machine, payload.state);
@@ -225,10 +253,36 @@ export class ActivityMonitor {
           this.refresh(cx);
           return;
         }
+        const now = Date.now();
+        const archived = background.filter(row => row.archivedAt != null).map(row => ({
+          ...row, archiveIdentity, archiveExpiresAt: now + ARCHIVE_WINDOW_MS - (row.archiveAgeMs ?? 0),
+          meta: row.meta?.durationRunning ? { ...row.meta, durationAt: now } : row.meta,
+        }));
+        background = background.filter(row => row.archivedAt == null);
+        const cached = this.archives.get(machine);
+        const previous = !archiveIdentity || cached?.identity === archiveIdentity ? cached : undefined;
+        const regular = new Set(background.map(row => row.sessionID));
+        const stillArchived = row => !regular.has(row.sessionID);
+        let changedArchive = Boolean(cached && !previous);
+        if (changedArchive) this.archives.delete(machine);
+        if (includeArchived) {
+          const seen = new Set(archived.map(row => row.sessionID));
+          const history = archiveAvailable ? archived.filter(row => row.archiveListed) : (previous?.history ?? []).filter(stillArchived);
+          // A partial or failed response never promotes old live-only rows
+          // into retained history or keeps an unconfirmed timer running.
+          const rows = archiveAvailable ? archived : [...archived, ...history.filter(row => !seen.has(row.sessionID))
+              .map(row => ({ ...row, archiveIdentity: null, status: "idle",
+                meta: { ...row.meta, durationRunning: false } }))];
+          changedArchive = previous?.available !== archiveAvailable || JSON.stringify(previous?.rows) !== JSON.stringify(rows);
+          this.archives.set(machine, { identity: archiveIdentity ?? previous?.identity, available: archiveAvailable, history, rows });
+        } else if (previous && regular.size) {
+          this.archives.set(machine, { ...previous, rows: previous.rows.filter(stillArchived),
+            history: previous.history.filter(stillArchived) });
+        }
         const changedBackground = JSON.stringify(this.background.get(machine) ?? []) !== JSON.stringify(background);
         if (background.length) this.background.set(machine, background);
         else this.background.delete(machine);
-        if (this.accept(next) || changedBackground) cx.notify();
+        if (this.accept(next) || changedBackground || changedArchive) cx.notify();
         if (connected) {
           this.failures.delete(machine);
           this.retryAt.delete(machine);
@@ -251,6 +305,7 @@ export class ActivityMonitor {
     this.reconnectTimers.clear();
     this.bridgeStates.clear();
     this.background.clear();
+    this.archives.clear();
     this.verifiedResumes.clear();
     this.explicitClients.clear();
     this.presentationHints.clear();
@@ -407,8 +462,11 @@ export class ActivityMonitor {
 
   session(agent, sessionID) {
     const info = this.results[agent.address];
-    const known = info?.sessionID && (Object.hasOwn(info, "sessionTitle") || !info.error) ? info : this.good[agent.address];
-    if (!sessionID) return null;
+    // A caption match can hide only its own terminal row, never claim an ID.
+    if (!sessionID) return info?.excluded && info.presentationKey && info.title === agent.title
+      && info.sessionTitle === captionOf(agent.title) ? info : null;
+    const confirmed = info?.sessionID && (Object.hasOwn(info, "sessionTitle") || Object.hasOwn(info, "excluded"));
+    const known = confirmed || (info?.sessionID && !info.error) ? info : this.good[agent.address];
     if (known?.sessionID === sessionID) return known;
     const binding = this.bindings.get(agent.address);
     return binding?.id === sessionID && binding.title ? { sessionID, sessionTitle: binding.title } : null;
@@ -423,11 +481,33 @@ export class ActivityMonitor {
     return this.presentationHints.get(agent.address);
   }
 
-  backgroundRows() {
-    return [...this.background].flatMap(([machine, sessions]) => sessions.map(s => ({
+  backgroundRows(archived = false) {
+    const groups = archived ? [...this.archives].map(([machine, info]) => [machine, info.rows]) : [...this.background];
+    return groups.flatMap(([machine, sessions]) => sessions.map(s => ({
       ...s, machine, address: sessionAddress(machine, s.sessionID),
       program: { name: "OpenCode" }, status: s.status ?? "working", background: true,
     })));
+  }
+
+  archiveStatus() {
+    const machines = [...this.desiredKeys.keys()];
+    if (!machines.length || machines.some(machine => this.archives.get(machine)?.available === false)) return "unavailable";
+    return machines.some(machine => !this.archives.has(machine)) ? "loading" : "ready";
+  }
+
+  canOpenArchive(agent) {
+    return Boolean(agent.archiveIdentity && this.archives.get(agent.machine)?.rows.some(row =>
+      row.sessionID === agent.sessionID && row.archiveIdentity === agent.archiveIdentity
+      && row.folder === agent.folder && row.archiveExpiresAt > Date.now()));
+  }
+
+  async confirmArchive(agent) {
+    if (!this.canOpenArchive(agent) || !this.scriptPromise) return false;
+    const script = await this.scriptPromise;
+    if (!script) return false;
+    const result = await exec("python3", ["-c", script, "--check-archive", agent.archiveIdentity,
+      agent.sessionID, agent.folder], { on: agent.machine, timeout: 5000 });
+    return result.code === 0 && result.stdout.trim() === "true" && this.canOpenArchive(agent);
   }
 
   get(agent, sessionID) {
@@ -459,8 +539,17 @@ export class ActivityMonitor {
   }
 
   accept(next) {
-    Object.assign(this.results, next);
-    for (const [address, info] of Object.entries(next)) {
+    for (const [address, response] of Object.entries(next)) {
+      const previous = this.results[address];
+      let info = response;
+      // A lookup outage does not change archive state for the same process.
+      if (info.error && !Object.hasOwn(info, "sessionTitle") && !info.matchMissing && info.resumeVerified !== false
+        && previous && Object.hasOwn(previous, "sessionTitle")
+        && info.presentationKey && info.presentationKey === previous.presentationKey
+        && (info.sessionID ? info.sessionID === previous.sessionID : info.title === previous.title)) {
+        info = { ...info, sessionID: previous.sessionID, sessionTitle: previous.sessionTitle, excluded: Boolean(previous.excluded) };
+      }
+      this.results[address] = info;
       const lastName = this.presentationNames.get(address);
       if (info.matchMissing || info.excluded || info.resumeVerified === false
         || (lastName && (info.presentationKey !== lastName.presentationKey || info.title !== lastName.title

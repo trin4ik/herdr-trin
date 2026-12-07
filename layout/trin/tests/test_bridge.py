@@ -77,7 +77,7 @@ class ParserTests(unittest.TestCase):
 
 
 class FollowTests(unittest.TestCase):
-    def run_follow(self, snapshots, events=(), previous=None, targets=None, backgrounds=()):
+    def run_follow(self, snapshots, events=(), previous=None, targets=None, backgrounds=(), archive_cache=None):
         order = []
         self.collected_targets = []
         self.dirty_at_collect = []
@@ -104,17 +104,18 @@ class FollowTests(unittest.TestCase):
                 order.append("close")
         values = iter(snapshots)
         background_values = iter(backgrounds)
-        def collect(api, targets):
+        def collect(api, targets, include_archived):
             order.append("snapshot")
             self.collected_targets.append(copy.deepcopy(targets))
             self.dirty_at_collect.append(copy.deepcopy(getattr(api, "dirty_sessions", set())))
             return next(values), next(background_values, [])
         api = type("API", (), {})()
         api.shell_cache = {"at": 100, "items": []}
+        api.archive_metrics_cache = archive_cache or {}
         self.api = api
         with patch.object(bridge, "subscribe", subscribe), patch.object(bridge, "collect_panel", collect), \
                 patch.object(bridge.select, "select", side_effect=[([0], [], [])] * max(0, len(events) - 1) + [([], [], [])] * 20):
-            result = bridge.follow(api, targets or [], previous)
+            result = bridge.follow(api, targets or [], previous, include_archived=archive_cache is not None)
         return result, order
 
     def test_initial_snapshot_subscribes_first_and_closes(self):
@@ -141,6 +142,14 @@ class FollowTests(unittest.TestCase):
                 self.assertEqual(result["reason"], "event")
                 self.assertEqual(order, ["subscribe", "snapshot", "read", "snapshot", "close"])
                 self.assertNotIn("session.text.delta", self.api.event_types)
+
+    def test_usage_event_without_id_invalidates_archive_metrics_without_open_terminals(self):
+        archived = [{"sessionID": "ses_archived", "archivedAt": 100, "meta": {"contextTokens": 10}}]
+        event = b'data: {"type":"session.usage.updated"}\n\n'
+        self.run_follow([{}, {}], [event], bridge.fingerprint({}, archived),
+                        backgrounds=[archived, archived], archive_cache={"ses_archived": {}})
+        self.assertIn("session.usage.updated", self.api.event_types)
+        self.assertEqual(self.dirty_at_collect, [set(), {"ses_archived"}])
 
     def test_background_model_updates_on_first_step_without_another_lifecycle_event(self):
         first = [{"sessionID": "ses_job", "meta": {"modelID": None}}]

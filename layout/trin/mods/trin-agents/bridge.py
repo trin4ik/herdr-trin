@@ -40,6 +40,7 @@ DISCOVERY_EVENTS = {
     "session.archived", "session.unarchived", "session.renamed", "session.moved",
     "session.model.selected", "session.step.started", "location.shutdown",
 }
+ARCHIVE_EVENTS = {"session.step.ended", "session.usage.updated", "session.compaction.ended", "session.revert.committed"}
 
 
 class SSE:
@@ -75,7 +76,7 @@ class SSE:
         return events
 
 
-def fingerprint(snapshot, background=()):
+def fingerprint(snapshot, background=(), archive_available=None):
     """Clock advancement alone is NOT a data change (avoids a busy loop)."""
     stable = copy.deepcopy(snapshot)
     for info in stable.values():
@@ -84,7 +85,14 @@ def fingerprint(snapshot, background=()):
         meta.pop("durationAt", None)
         if meta.get("durationRunning"):
             meta.pop("durationMs", None)
-    return hashlib.sha256(json.dumps([stable, background], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    rows = copy.deepcopy(background)
+    for row in rows:
+        row.pop("archiveAgeMs", None)
+        meta = row.get("meta") or {}
+        meta.pop("durationAt", None)
+        if meta.get("durationRunning"):
+            meta.pop("durationMs", None)
+    return hashlib.sha256(json.dumps([stable, rows, archive_available], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 @contextmanager
@@ -106,18 +114,20 @@ def subscribe(api):
         connection.close()
 
 
-def packet(snapshot, key, connected, reason, now=None, *, background=None):
+def packet(snapshot, key, connected, reason, now=None, *, background=None, archive_available=None):
     """Send a duration, not a remote wall clock, to avoid machine clock skew."""
     now = int(time.time() * 1000) if now is None else now
     snapshot = copy.deepcopy(snapshot)
+    background = copy.deepcopy(background)
     for info in snapshot.values():
         info["eventBridge"] = connected
+    for info in [*snapshot.values(), *(background or [])]:
         meta = info.get("meta") or {}
         if meta.get("durationRunning") and meta.get("durationMs") is not None:
             meta["durationMs"] += max(0, now - meta["durationAt"])
             meta["durationAt"] = 0  # replaced with the receiving client's clock
     return {"snapshot": snapshot, "background": background, "key": key,
-            "connected": connected, "reason": reason}
+            "connected": connected, "reason": reason, "archiveAvailable": archive_available}
 
 
 def invalidations(events):
@@ -132,29 +142,33 @@ def invalidations(events):
     return result
 
 
-def follow(api, targets, previous=None, budget=24):
+def follow(api, targets, previous=None, budget=24, include_archived=False):
     targets = copy.deepcopy(targets)
     started = time.monotonic()
     deadline, listen_end = started + budget, started + min(18, budget - 4)
     api.deadline = min(deadline, started + 12)
-    api.event_types = DISCOVERY_EVENTS if not targets else None
+    api.event_types = None if targets else DISCOVERY_EVENTS | (ARCHIVE_EVENTS if include_archived else set())
+    def result(snapshot, background, key, reason):
+        return packet(snapshot, key, True, reason, background=background,
+                      archive_available=getattr(api, "archive_available", None))
+
     with subscribe(api) as (response, sock):
-        snapshot, background = collect_panel(api, targets)
-        key = fingerprint(snapshot, background)
+        snapshot, background = collect_panel(api, targets, include_archived)
+        key = fingerprint(snapshot, background, getattr(api, "archive_available", None))
         # Initial state, reconciliation across a reconnect gap, and bounded
         # history bootstrap are delivered without waiting for another event.
         # A not-yet-identifiable session is NOT a disconnected event stream.
         # Keep listening for its creation/model/title updates; fingerprinting
         # prevents unchanged lookup errors from causing a reconnect busy loop.
         if key != previous:
-            return packet(snapshot, key, True, "reconcile", background=background)
+            return result(snapshot, background, key, "reconcile")
         parser = SSE()
         while time.monotonic() < listen_end:
             sock.settimeout(max(0.01, listen_end - time.monotonic()))
             try:
                 chunk = response.read1(65536)
             except (TimeoutError, socket.timeout):
-                return packet(snapshot, key, True, "renew", background=background)
+                return result(snapshot, background, key, "renew")
             if not chunk:
                 raise Unavailable()
             current_events = invalidations(parser.feed(chunk))
@@ -203,21 +217,23 @@ def follow(api, targets, previous=None, budget=24):
                     if sid:
                         api.dirty_sessions.add(sid)
                     else:
+                        api.dirty_sessions.update(getattr(api, "archive_metrics_cache", {}))
                         for target in targets:
                             target.pop("metricsCache", None)
             api.deadline = deadline
-            snapshot, background = collect_panel(api, targets)
-            next_key = fingerprint(snapshot, background)
+            snapshot, background = collect_panel(api, targets, include_archived)
+            next_key = fingerprint(snapshot, background, getattr(api, "archive_available", None))
             api.dirty_sessions = set()
             if next_key != key:
-                return packet(snapshot, next_key, True, "event", background=background)
-        return packet(snapshot, key, True, "renew", background=background)
+                return result(snapshot, background, next_key, "event")
+        return result(snapshot, background, key, "renew")
 
 
 def main():
     targets = json.loads(sys.argv[1])
     previous = json.loads(sys.argv[2]) if len(sys.argv) > 2 else None
     state = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    include_archived = len(sys.argv) > 4 and sys.argv[4] == "true"
     api = None
     try:
         api = API()
@@ -225,10 +241,12 @@ def main():
         identity = api.identity
         if state.get("identity") == identity:
             api.shell_cache = state.get("shells")
-        result = follow(api, targets, previous)
+            api.archive_metrics_cache = state.get("archiveMetrics") or {}
+        result = follow(api, targets, previous, include_archived=include_archived)
         shells = getattr(api, "shell_cache", None)
         result["state"] = {"identity": identity,
-                           "shells": shells if shells and len(shells["items"]) <= 512 else None}
+                           "shells": shells if shells and len(shells["items"]) <= 512 else None,
+                           "archiveMetrics": getattr(api, "archive_metrics_cache", {}) if include_archived else None}
     except Exception:
         # A failed stream must not erase cached counts or disclose credentials,
         # prompts, URLs or raw event payloads. Retry is backed off by the caller.
@@ -236,11 +254,13 @@ def main():
             if api is None:
                 raise Unavailable()
             api.deadline = time.monotonic() + 3
-            snapshot, background = collect_panel(api, targets)
+            snapshot, background = collect_panel(api, targets, include_archived)
         except Exception:
             snapshot = {t["address"]: {"title": t["title"], "error": "OpenCode event bridge is unavailable"} for t in targets}
             background = None
-        result = packet(snapshot, None, False, "unavailable", background=background)
+        result = packet(snapshot, None, False, "unavailable", background=background,
+                        archive_available=getattr(api, "archive_available", False) if background is not None else False)
+    result["serviceIdentity"] = getattr(api, "identity", None)
     print(json.dumps(result, ensure_ascii=False))
 
 

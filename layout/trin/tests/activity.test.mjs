@@ -242,6 +242,51 @@ function bridgeFixture(exec, extra = {}, titles) {
   }, notifications: () => notifications };
 }
 
+test("a legacy report can recover resumed metrics without recovering session ownership", async () => {
+  const row = { ...agent, app: "opencode", space: "remote", title: "OC | Task" };
+  const server = "http://127.0.0.1:1234", id = "ses_resumed";
+  const report = { app: "opencode", state: "working", title: "Task" };
+  const terminal = { address: row.address, created_ms: 50, records: { [id]: report }, report,
+    foreground: { pid: 44, argv: ["opencode", "--server", server] } };
+  const saved = { machine: "peer", clientPid: 44, created: 50, requiresProbe: true,
+    retiredReport: id, retiredVersion: [report.state, report.title, null] };
+  const calls = [];
+  const { monitor, cx, tasks, tick } = bridgeFixture(async (_cmd, args) => {
+    const [target] = JSON.parse(args[2]);
+    calls.push(target);
+    return { code: 0, stdout: JSON.stringify({ connected: true, snapshot: {
+      t1: { title: target.title, sessionID: id, sessionTitle: "Task", resumeVerified: true,
+        meta: { modelID: "confirmed", contextTokens: 42, contextLimit: 100 } },
+    } }) };
+  }, { agents: () => [row], terminals: () => [terminal], spaces: () => [{ id: "remote", machine: "peer" }],
+    machines: () => [{ name: "peer", layout: "ready" }] }, { [row.address]: saved });
+  monitor.refresh(cx);
+  await tasks[0];
+  assert.equal(calls[0].foreignService, false);
+  assert.equal(calls[0].sessionID, null);
+  assert.deepEqual(calls[0].resumeProbe, { server });
+  assert.equal(monitor.details(row).modelID, "confirmed");
+  assert.equal(monitor.details(row).contextLimit, 100);
+  assert.equal(monitor.boundSessionID(row, terminal, false, "peer"), null);
+
+  terminal.report = { app: "opencode", state: "idle" };
+  delete terminal.records;
+  monitor.refresh(cx);
+  tick();
+  await tasks[1];
+  assert.equal(calls[1].foreignService, false, "idle OpenCode can omit both title and keyed reports");
+  assert.equal(calls[1].presentationID, id);
+  assert.equal(monitor.details(row).modelID, "confirmed");
+
+  terminal.foreground.argv = ["opencode", "--standalone"];
+  monitor.refresh(cx);
+  tick();
+  await tasks[2];
+  assert.equal(calls[2].foreignService, true);
+  assert.equal(calls[2].resumeProbe, undefined);
+  monitor.close();
+});
+
 test("Herdr child terminals with panes are not OpenCode bridge targets", async () => {
   const root = { ...agent, app: "opencode", space: "local" };
   const child = { ...root, address: "t2", pane: "p2", title: "Child" };
@@ -527,7 +572,7 @@ test("background sessions appear without terminal targets and disappear on compl
   monitor.refresh(cx);
   await Promise.all([...tasks]);
   assert.equal(calls, 2);
-  assert.equal(monitor.backgroundRows([]).length, 2, "IDs are scoped to the machine's managed service");
+  assert.equal(monitor.backgroundRows().length, 2, "IDs are scoped to the machine's managed service");
   const rows = monitor.backgroundRows();
   assert.equal(rows.length, 2, "the panel reconciles these against current terminal reports");
   assert.ok(rows.some(row => row.machine === "ssh-host"));
@@ -537,8 +582,103 @@ test("background sessions appear without terminal targets and disappear on compl
   monitor.refresh(cx);
   tick();
   await Promise.all([...tasks]);
-  assert.equal(monitor.backgroundRows([]).length, 0);
+  assert.equal(monitor.backgroundRows().length, 0);
   assert.equal(calls, 3, "do not query a disconnected machine");
+  monitor.close();
+});
+
+test("archive history is scoped to its mode and kept when a refresh fails", async () => {
+  const archived = { sessionID: "ses_archived", archivedAt: 0, archiveListed: true, status: "working",
+    meta: { durationRunning: true, durationMs: 2000 } };
+  const regular = { sessionID: "ses_regular", status: "working" };
+  let available = true;
+  let running = null;
+  let unarchived = false, disconnected = false;
+  const { monitor, cx, tasks, tick } = bridgeFixture(async (_cmd, args) => {
+    const show = args.at(-1) === "true";
+    return { code: 0, stdout: JSON.stringify({ connected: true, snapshot: {}, key: "key",
+      archiveAvailable: show && available, background: disconnected ? null : !show ? [regular,
+        ...(unarchived ? [{ sessionID: archived.sessionID, status: "working" }] : [])]
+        : [regular, ...(available ? [archived] : []), ...(unarchived ? [{ sessionID: archived.sessionID, status: "working" }] : []),
+          ...(running ? [{ sessionID: running, archivedAt: 1, status: "working" }] : [])] }) };
+  }, { agents: () => [] });
+  monitor.refresh(cx);
+  await Promise.all([...tasks]);
+  assert.equal(monitor.backgroundRows(true).length, 0);
+  monitor.includeArchived = true;
+  monitor.refresh(cx);
+  assert.equal(monitor.archiveStatus(), "loading");
+  running = "ses_older_running";
+  tick();
+  await Promise.all([...tasks]);
+  assert.equal(monitor.archiveStatus(), "ready");
+  assert.deepEqual(Array.from(monitor.backgroundRows(true), r => r.sessionID), ["ses_archived", "ses_older_running"]);
+  available = false;
+  running = "ses_another_running";
+  tick();
+  await Promise.all([...tasks]);
+  assert.equal(monitor.archiveStatus(), "unavailable");
+  assert.deepEqual(Array.from(monitor.backgroundRows(true), r => r.sessionID), ["ses_another_running", "ses_archived"]);
+  disconnected = true;
+  tick();
+  await Promise.all([...tasks]);
+  assert.deepEqual(Array.from(monitor.backgroundRows(true), r => r.sessionID), ["ses_archived"]);
+  assert.equal(monitor.backgroundRows(true)[0].status, "idle");
+  assert.equal(monitor.backgroundRows(true)[0].meta.durationRunning, false);
+  monitor.includeArchived = false;
+  monitor.refresh(cx);
+  running = null;
+  disconnected = false;
+  unarchived = true;
+  tick();
+  await Promise.all([...tasks]);
+  assert.deepEqual(Array.from(monitor.backgroundRows(true)), []);
+  assert.deepEqual(Array.from(monitor.backgroundRows(), r => r.sessionID), ["ses_regular", "ses_archived"]);
+  monitor.includeArchived = true;
+  monitor.refresh(cx);
+  unarchived = false;
+  tick();
+  await Promise.all([...tasks]);
+  assert.equal(monitor.archiveStatus(), "unavailable");
+  assert.deepEqual(Array.from(monitor.backgroundRows(true)), []);
+  monitor.close();
+});
+
+test("archive history stays visible after a failed read but cannot open on another service", async () => {
+  const archived = { sessionID: "ses_archived", archivedAt: 1, archiveListed: true, folder: "/fixture" };
+  let serviceIdentity = "first", archiveAvailable = true;
+  const { monitor, cx, tasks, tick } = bridgeFixture(async (_cmd, args) => {
+    if (args[2] === "--check-archive") {
+      return { code: 0, stdout: String(args[3] === serviceIdentity) };
+    }
+    return { code: 0, stdout: JSON.stringify({ connected: true, snapshot: {}, key: "key", serviceIdentity,
+      archiveAvailable, background: archiveAvailable ? [archived] : [] }) };
+  }, { agents: () => [] });
+  monitor.includeArchived = true;
+  monitor.refresh(cx);
+  await tasks[0];
+  const [row] = monitor.backgroundRows(true);
+  assert.equal(await monitor.confirmArchive(row), true);
+
+  archiveAvailable = false;
+  tick();
+  await tasks[1];
+  assert.equal(monitor.backgroundRows(true).length, 1);
+  assert.equal(monitor.canOpenArchive(row), false);
+  assert.equal(await monitor.confirmArchive(row), false);
+
+  serviceIdentity = "second";
+  monitor.includeArchived = false;
+  monitor.refresh(cx);
+  tick();
+  await Promise.all([...tasks]);
+  assert.deepEqual(Array.from(monitor.backgroundRows(true)), []);
+  serviceIdentity = null;
+  monitor.includeArchived = true;
+  monitor.refresh(cx);
+  tick();
+  await Promise.all([...tasks]);
+  assert.deepEqual(Array.from(monitor.backgroundRows(true)), []);
   monitor.close();
 });
 

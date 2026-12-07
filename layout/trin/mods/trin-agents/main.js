@@ -2,7 +2,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, spaces, machines, exec, notify, run, theme, shared, setShared, setAgentOrder, setBadge, layout, checking } from "herdr";
+import { agents, terminals, panes, spaces, machines, exec, notify, run, theme, shared, setShared, setAgentOrder, setBadge, layout, checking, nextCommand } from "herdr";
 import { ActivityMonitor } from "./activity.js";
 import { attachedAgents, isOpenCode, processArgsKey, sessionAddress } from "./identity.js";
 import { BackgroundAdmission } from "./background.js";
@@ -30,6 +30,12 @@ function find(node, id) {
     if (found) return found;
   }
   return null;
+}
+
+function revealTab(tab) {
+  if (tab && find(layout(), "session-body")?.active === "hidden-tabs-empty") {
+    setShared("trin.sessions.reveal", { id: tab, at: Date.now() });
+  }
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
@@ -69,6 +75,13 @@ export default class Agents extends View {
     this.live = !checking();
     if (!this.live) return;
     this.activity.refresh(cx);
+    cx.spawn(async cx => {
+      while (!this.closed) {
+        const command = await nextCommand();
+        if (this.closed) return;
+        if (command === "show-working" || command === "show-background") this.selectArchive(command === "show-background", cx);
+      }
+    });
     // Maintain topology/retry scheduling, not a 5s API poll. Each machine has
     // one outstanding SSE bridge call; healthy calls reconnect themselves.
     cx.timer.every(5000, cx => {
@@ -89,6 +102,15 @@ export default class Agents extends View {
     if (this.badge !== undefined) setBadge(null);
   }
 
+  selectArchive(show, cx) {
+    if (Boolean(this.showArchive) === show) return;
+    this.showArchive = show;
+    this.cancelDrag(cx);
+    this.activity.includeArchived = show;
+    if (this.live) this.activity.refresh(cx);
+    cx.notify();
+  }
+
   currentAttachment(agent, expected) {
     const sp = spaces(), all = new Map(terminals().map(t => [t.address, t]));
     const space = sp.find(s => s.id === agent.space && s.tabs.some(t => t.id === agent.tab));
@@ -101,6 +123,23 @@ export default class Agents extends View {
   }
 
   openBackground(agent, cx) {
+    if (agent.archivedAt == null) return this.revealBackground(agent, cx);
+    this.archiveOpens ??= new Set();
+    if (this.archiveOpens.has(agent.address) || !this.activity.canOpenArchive(agent)) return;
+    this.archiveOpens.add(agent.address);
+    cx.spawn(async cx => {
+      try {
+        if (!await this.activity.confirmArchive(agent)) throw Error("Archive session changed");
+        if (!this.closed) this.revealBackground(agent, cx);
+      } catch {
+        if (!this.closed) notify({ title: "Сессии", body: "Архивная сессия больше не подтверждена.", level: "error" });
+      } finally {
+        this.archiveOpens.delete(agent.address);
+      }
+    });
+  }
+
+  revealBackground(agent, cx) {
     this.opening ??= new BackgroundOpens();
     // Attached status and the background list arrive independently. A click
     // from the old frame must not launch again before the next render.
@@ -125,6 +164,7 @@ export default class Agents extends View {
       if (existing.pane) run("pane.focus", { pane: existing.pane });
       else if (existing.tab && sp.some(s => s.tabs.some(t => t.id === existing.tab))) run("tab.select", { id: existing.tab });
       if (existing.space) setShared("trin.projects.external-space", project ? null : existing.space);
+      revealTab(existing.tab);
       return;
     }
     const { sessionID, folder, machine } = agent;
@@ -160,6 +200,7 @@ export default class Agents extends View {
         if (project && state.selected !== project.id) setShared("trin.projects.v1", { ...state, selected: project.id });
         run("tab.select", { id: reply.tab });
         if (spaceID) setShared("trin.projects.external-space", project ? null : spaceID);
+        revealTab(reply.tab);
         cx.notify();
       } catch {
         this.opening.cancel(agent.address, target);
@@ -287,7 +328,7 @@ export default class Agents extends View {
       }
       const session = this.activity.session?.(agent, sessionID);
       if (session?.excluded) {
-        excluded.add(id);
+        if (sessionID) excluded.add(id);
         continue;
       }
       if (sessionID) {
@@ -312,6 +353,7 @@ export default class Agents extends View {
       groups.get(id).push({ id, agent, hidden, folder: session?.sessionFolder });
     }
     for (const [id, group] of groups) {
+      if (excluded.has(id)) continue;
       // Only a bound session's own directory can settle cross-project ownership.
       // Neither the focused pane, launch cwd nor a native tab caption proves it.
       const folders = [...new Set(group.map(r => r.folder).filter(Boolean))];
@@ -384,9 +426,7 @@ export default class Agents extends View {
       if (a.pane) run("pane.focus", { pane: a.pane });
       else run("tab.select", { id: a.tab });
       if (a.space) setShared("trin.projects.external-space", p ? null : a.space);
-      if (find(layout(), "session-body")?.active === "hidden-tabs-empty") {
-        setShared("trin.sessions.reveal", { id: a.tab, at: Date.now() });
-      }
+      revealTab(a.tab);
     };
     // Track work time even when the compact rail doesn't show it.
     const now = Date.now();
@@ -400,7 +440,11 @@ export default class Agents extends View {
       }
       return null;
     };
-    this.clock.sync(roots, details, now);
+    const showArchive = Boolean(this.showArchive);
+    const archiveRows = showArchive ? (this.activity.backgroundRows?.(true) ?? [])
+      .sort((a, b) => Number(b.status === "working") - Number(a.status === "working") || a.archiveAgeMs - b.archiveAgeMs) : [];
+    if (archiveRows.some(row => row.status === "working")) this.working = true;
+    this.clock.sync([...roots, ...archiveRows], a => a.archivedAt != null ? { ...a.meta, sessionID: a.sessionID } : details(a), now);
     const claimed = new Set([...attached.keys(), ...excluded]);
     this.opening ??= new BackgroundOpens();
     const pendingOpen = this.opening.reconcile(tabs, attached, openCodeByTab, all, now, ps);
@@ -433,8 +477,10 @@ export default class Agents extends View {
       const pic = spaceAvatar(spaceOf(a), t);
       const sid = sessionIDs.get(a.address);
       const meta = a.background ? a.meta : details(a);
-      const backgroundHint = a.background ? `Фоновая сессия · ${a.machine ?? "Этот компьютер"}` : null;
-      const ready = a.status === "done";
+      const archive = a.archivedAt != null;
+      const status = archive && a.status !== "working" ? "idle" : a.status;
+      const backgroundHint = a.background ? `${archive ? "Архивная сессия" : "Фоновая сессия"} · ${a.machine ?? "Этот компьютер"}` : null;
+      const ready = a.status === "done" && !archive;
       if (collapsed) {
         const needsYou = a.status === "blocked";
         const attention = ready || needsYou;
@@ -461,9 +507,9 @@ export default class Agents extends View {
               .items_center().justify_center()
               .when(ready, el => el.child(svg("mods/workspace-chrome/check.svg").size(12).text_color(t.chrome)))
               .when(needsYou, el => el.child(div().font_bold().text_size(12).text_color(t.chrome).child("!")))
-              .when(!attention, el => el.child(statusIndicator(t, a.status)))));
+              .when(!attention, el => el.child(statusIndicator(t, status)))));
       }
-      const idle = a.status === "idle" && !a.focused;
+      const idle = status === "idle" && !a.focused;
       const name = label(a);
       const activity = this.activity?.get(a, sid);
       const notice = backgroundHint ?? this.activity?.notice(a, sid);
@@ -483,12 +529,27 @@ export default class Agents extends View {
            .child(pic)
           .child(div().h(18).line_height("18px").flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground)
             .tooltip(notice ? `${name}\n${notice}` : name).child(name))
-          .child(statusIndicator(t, a.status)))
-        .child(sessionDetails(t, meta, activity, this.clock.value(a.address), a.address, a.background));
+           .child(statusIndicator(t, status)))
+        .child(sessionDetails(t, meta, activity, this.clock.value(a.address), a.address, a.background && !archive));
     };
 
     const hiddenHeight = HIDDEN_HEADER_HEIGHT + (this.hiddenOpen
       ? Math.min(hidden.length, HIDDEN_VISIBLE_ROWS) * (rowHeight + HIDDEN_ROW_BOTTOM_PADDING) : 0);
+    const archiveStatus = showArchive ? this.activity.archiveStatus?.() : null;
+    const archiveNotice = archiveStatus === "loading" ? "Загрузка архива…"
+      : archiveStatus === "unavailable" ? "Архив не удалось обновить."
+      : archiveRows.length === 0 ? "Архивных сессий нет." : null;
+    const modeButton = (archive, label) => {
+      const active = showArchive === archive;
+      return h_flex().id(archive ? "sessions-show-background" : "sessions-show-working")
+        .h(24).w("50%").flex_none().min_w(0).px(4).rounded(4).items_center().justify_center()
+        .cursor_pointer().text_color(active ? t.foreground : t.muted)
+        .when(active, el => el.bg(t.selected).font_medium())
+        .when(!active, el => el.hover(h => h.bg(t.hover)))
+        .accessibility_label(`${label}${active ? " — выбрано" : ""}`)
+        .on_click((_e, cx) => this.selectArchive(archive, cx))
+        .child(div().truncate().child(label));
+    };
     return v_flex()
       .size_full()
       .min_h(0)
@@ -499,19 +560,35 @@ export default class Agents extends View {
       .when(!collapsed, el => el.child(h_flex().id("sessions-title").h(28).flex_none().pl(16).pr(10).items_center()
         .text_size(11).text_color(t.dim)
         .child(div().flex_1().min_w(0).truncate().child("Сессии")
-          .when(this.rows.length > 1, title => title.tooltip("Перетащите строку выше или ниже, чтобы изменить порядок")))))
+          .when(!showArchive && this.rows.length > 1, title => title.tooltip("Перетащите строку выше или ниже, чтобы изменить порядок")))))
+      .when(!collapsed, el => el.child(h_flex().w_full().px(10).pb(4).flex_none()
+        .child(h_flex().w_full().p(2).rounded(6).bg(t.raised).text_size(11)
+          .child(modeButton(false, "Рабочие")).child(modeButton(true, "Фоновые")))))
+      .when(collapsed, el => el.child(h_flex().h(32).flex_none().items_center().justify_center()
+        .child(h_flex().id("sessions-switch-mode").size(28).rounded(5).items_center().justify_center()
+          .when(showArchive, h => h.bg(t.selected)).cursor_pointer().hover(h => h.bg(t.hover))
+          .tooltip(showArchive ? "Показать рабочие сессии" : "Показать фоновые сессии")
+          .accessibility_label(showArchive ? "Показать рабочие сессии" : "Показать фоновые сессии")
+          .on_click((_e, cx) => this.selectArchive(!showArchive, cx))
+          .child(svg("mods/workspace-chrome/archive.svg").size(15).text_color(showArchive ? t.foreground : t.muted)))))
       .child(v_flex().id("ag-list").flex_1().min_h(0).pt(collapsed ? 6 : 0).px(collapsed ? 0 : 8).overflow_y_scrollbar()
         .when(!collapsed, el => el.mode("always"))
         .on_mouse_move((event, cx) => this.dragTarget(event, null, cx))
         .on_mouse_up("left", (_event, cx) => this.cancelDrag(cx))
         .on_mouse_down_out((_event, cx) => this.cancelDrag(cx))
         .on_hover((over, cx) => { if (!over) this.cancelDrag(cx); })
-        .when(this.rows.length === 0 && !collapsed, el =>
+        .when(!showArchive && this.rows.length === 0 && !collapsed, el =>
           el.child(div().px(4).text_size(12).text_color(t.muted).child(hidden.length ? "Нет открытых сессий." : "Нет сессий со статусом.")))
-        .children(this.rows.map(item => this.sortable(row(item.agent), item, label(item.agent), collapsed, t, focusAgent))))
+        .when(showArchive && Boolean(archiveNotice), el =>
+          el.child(div().px(4).text_size(12).text_color(t.muted).tooltip(archiveNotice)
+            .child(collapsed ? "—" : archiveNotice)))
+         .children(showArchive ? archiveRows.map(a => row(a)
+           .when(this.activity.canOpenArchive(a), el => el.cursor_pointer().accessibility_label(`Открыть архивную сессию: ${label(a)}`)
+             .on_click((_e, cx) => focusAgent(a, cx))))
+          : this.rows.map(item => this.sortable(row(item.agent), item, label(item.agent), collapsed, t, focusAgent))))
       // The scrollbar wrapper has no intrinsic height. Reserve space for
       // its viewport explicitly, leaving room for the main sessions list.
-      .when(hidden.length > 0, el => el.child(v_flex().id("hidden-sessions").w_full().flex_none()
+      .when(!showArchive && hidden.length > 0, el => el.child(v_flex().id("hidden-sessions").w_full().flex_none()
           .h(hiddenHeight).min_h(HIDDEN_HEADER_HEIGHT).when(this.hiddenOpen, section => section.max_h("45%"))
           .child(h_flex().id("hidden-sessions-toggle").w_full().h(HIDDEN_HEADER_HEIGHT).px(collapsed ? 2 : 14).gap(4).items_center()
             .flex_none().when(collapsed, h => h.justify_center()).border_t(1).border_color(t.border)
