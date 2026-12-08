@@ -80,6 +80,14 @@ export default class Agents extends View {
           try { target = JSON.parse(decodeURIComponent(command.slice("close-session--".length))); } catch { continue; }
           this.dismiss(target, cx);
         }
+        // Same as a click on the row; lets scripts and the palette open a listed session.
+        if (command.startsWith("open-session--")) {
+          let target;
+          try { target = JSON.parse(decodeURIComponent(command.slice("open-session--".length))); } catch { continue; }
+          const row = target && this.data.find(r => r.machine === (target.machine ?? null)
+            && r.provider === target.provider && r.sessionID === target.sessionID);
+          if (row) this.openSession(row, cx);
+        }
       }
     });
   }
