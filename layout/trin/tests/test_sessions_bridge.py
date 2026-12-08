@@ -34,8 +34,8 @@ class API:
         value = self.values[path]
         return value(query) if callable(value) else value
 
-    def request(self, path, *, payload):
-        self.calls.append(("PATCH", path, payload))
+    def request(self, path, *, payload, method="PATCH"):
+        self.calls.append((method, path, payload))
 
 
 class BridgeTests(unittest.TestCase):
@@ -197,3 +197,32 @@ class BridgeTests(unittest.TestCase):
         packed = bridge.pack_state(state)
         self.assertLess(len(packed), 80001)
         self.assertEqual(bridge.unpack_state(packed), state)
+
+
+class CloseTests(unittest.TestCase):
+    def test_closing_a_finished_tab_marks_it_viewed_but_not_a_running_or_seen_one(self):
+        api = API({
+            "/api/session/active": {"data": {"ses_run": {"type": "running"}}},
+            "/api/session/ses_done": {"data": session("ses_done", time={"idle": 50, "viewed": 10})},
+            "/api/session/ses_seen": {"data": session("ses_seen", time={"idle": 50, "viewed": 50})},
+        })
+        bridge.acknowledge_closed(api, {"ses_done", "ses_seen", "ses_run"})
+        self.assertEqual([c for c in api.calls if c[0] == "POST"],
+                         [("POST", "/api/session/ses_done/view", {"idle": 50})])
+
+    def test_follow_acknowledges_only_sessions_that_lost_their_tab(self):
+        api = API({"/api/session": {"data": [session("ses_a"), session("ses_b")]},
+                   "/api/session/active": {"data": {}}, "/api/debug/location": [],
+                   "/api/session/ses_a/message": {"data": []}, "/api/session/ses_b/message": {"data": []}})
+        seen = []
+
+        @contextmanager
+        def subscribe(_):
+            yield None, None
+
+        with (patch.object(bridge, "subscribe", subscribe),
+              patch.object(bridge.time, "time", return_value=NOW / 1000),
+              patch.object(bridge, "acknowledge_closed", lambda _api, sids: seen.append(sids))):
+            first = bridge.follow(api, {"attached": ["ses_a", "ses_b"]}, 0)
+            bridge.follow(api, {"state": first["state"], "attached": ["ses_b"]}, 0)
+        self.assertEqual(seen, [{"ses_a"}])

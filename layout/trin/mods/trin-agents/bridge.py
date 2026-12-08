@@ -232,6 +232,25 @@ def view_session(api, sid):
         api.request(path + "/view", payload={"idle": idle}, method="POST")
 
 
+def acknowledge_closed(api, sids):
+    # Closing a session's tab means its result is seen. A child session (an
+    # agent-started one) is never marked viewed by its TUI, so do it here.
+    # A tab closed while the session still runs leaves the later result unread.
+    if not sids:
+        return
+    active = api.get("/api/session/active")["data"]
+    for sid in sorted(sids):
+        if sid in active or not SESSION_ID.fullmatch(sid):
+            continue
+        try:
+            time_ = api.get(session_path(sid))["data"].get("time") or {}
+            idle = time_.get("idle")
+            if isinstance(idle, (int, float)) and idle > (time_.get("viewed") or 0):
+                api.request(session_path(sid) + "/view", payload={"idle": idle}, method="POST")
+        except (HTTPError, Unavailable):
+            continue
+
+
 def read_sessions(api, attached, now):
     active = {sid for sid, value in api.get("/api/session/active")["data"].items()
               if value.get("type") == "running"}
@@ -519,6 +538,8 @@ def follow(api, request, started):
     notify_categories = sorted({value for value in request.get("notifyCategories", ["work"])
                                 if isinstance(value, str) and CATEGORY_ID.fullmatch(value)})
     work_ids = set(previous.get("metrics", {}))
+    if same_service:
+        acknowledge_closed(api, set(previous.get("attached", [])) - attached)
     events = set()
     with subscribe(api) as (response, sock):
         if (same_service and previous.get("attached") == sorted(attached)
