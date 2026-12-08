@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bindTerminals, sessionAddress, terminalBinding } from "../mods/trin-agents/binding.js";
-import { buildSessions, DAY, openingSpace, PendingOpens, projectFor, sessionCategory } from "../mods/trin-agents/sessions.js";
+import { buildSessions, DAY, openingSpace, PendingOpens, projectFor, sessionList } from "../mods/trin-agents/sessions.js";
 
 const now = 3 * DAY;
 const terminal = (address, sid, argv = ["opencode"]) => ({
@@ -9,7 +9,7 @@ const terminal = (address, sid, argv = ["opencode"]) => ({
   labels: sid == null ? {} : { "opencode.session": sid },
 });
 const info = (id, extra = {}) => ({ id, title: id, time: { created: now, updated: now }, ...extra });
-const own = (owner, category) => ({ herdr: { owner, category } });
+const closedBy = (owner, closed = now) => ({ herdr: { owner, closed } });
 
 test("a live label wins over argv; fallback only parses one explicit foreground resume flag", () => {
   const t = terminal("t1", "ses_current", ["opencode", "--session", "ses_previous"]);
@@ -64,31 +64,32 @@ test("a working terminal without a label or resume ID does not create a row", ()
   assert.deepEqual(projection.byTerminal, {});
 });
 
-test("subagents (tagged or not), inheritance, archive, recency, and quiet statuses are independent of the terminal title", () => {
+test("one rule: subagents and archived never; open tab → Work; closed → Background while busy or unread", () => {
   const old = { updated: now - 2 * DAY, created: now - 2 * DAY };
   const recent = { idle: now - 100, created: now - 2 * DAY, updated: now - 100 };
+  const seen = { ...recent, viewed: now - 100 };
   const sessions = [
     info("ses_work", { time: recent, outcome: "succeeded" }),
-    info("ses_quiet", { metadata: own("ses_quiet", "background"),
-      outcome: "failed", time: recent, metrics: { private: true } }),
-    info("ses_custom", { metadata: own("ses_custom", "custom-id") }),
-    info("ses_inherited", { parentID: "ses_quiet", metadata: own("ses_quiet", "background"), running: true }),
-    info("ses_child", { parentID: "ses_work" }),
-    info("ses_tagged_child", { parentID: "ses_work", metadata: own("ses_tagged_child", "work"), running: true }),
+    info("ses_away", { metadata: closedBy("ses_away"), time: old, running: true }),
+    info("ses_unread", { metadata: closedBy("ses_unread"), time: recent, outcome: "failed", metrics: { private: true } }),
+    info("ses_gone", { metadata: closedBy("ses_gone"), time: seen, outcome: "succeeded" }),
+    info("ses_copied", { metadata: closedBy("ses_parent"), time: recent, outcome: "succeeded" }),
+    info("ses_child", { parentID: "ses_work", running: true }),
     info("ses_archive", { time: { ...recent, archived: now } }),
     info("ses_stale", { time: old }),
-    info("ses_open", { time: old }),
+    info("ses_open", { time: old, metadata: closedBy("ses_open") }),
     info("ses_running", { time: old, running: true }),
   ];
-  const bindings = bindTerminals([terminal("t1", "ses_open"), terminal("t2", "ses_archive")], [], []);
+  const bindings = bindTerminals([terminal("t1", "ses_open"), terminal("t2", "ses_archive"), terminal("t3", "ses_child")], [], []);
   const { rows } = buildSessions(new Map([[null, sessions]]), bindings, [], now);
-  assert.deepEqual(rows.map(r => [r.sessionID, r.category, r.status, r.attention]), [
-    ["ses_work", "work", "done", true], ["ses_quiet", "background", "failed", false],
-    ["ses_custom", "background", "idle", false], ["ses_open", "work", "idle", false],
-    ["ses_running", "work", "working", false],
+  assert.deepEqual(rows.map(r => [r.sessionID, r.list, r.status, r.attention]), [
+    ["ses_work", "work", "done", true], ["ses_away", "background", "working", false],
+    ["ses_unread", "background", "failed", false], ["ses_copied", "work", "done", true],
+    ["ses_open", "work", "idle", false], ["ses_running", "work", "working", false],
   ]);
-  assert.equal(rows[1].metrics, null);
-  assert.equal(sessionCategory(info("ses_root", { metadata: own("ses_other", "background") })), "work");
+  assert.equal(rows[2].metrics, null);
+  assert.equal(sessionList(info("ses_x", { time: recent, outcome: "succeeded" }), false), "work");
+  assert.equal(sessionList(info("ses_x", { time: seen, outcome: "succeeded" }), false), null);
 });
 
 test("longest folder prefix matches whole path components, worktrees and the same machine", () => {
@@ -122,14 +123,4 @@ test("project match resolves symlinked spellings reported by the machine", () =>
   const paths = { "/home/user/projects/app": "/data/user/projects/app" };
   assert.equal(projectFor(projects, "srv", "/data/user/projects/app/.worktrees/x", paths)?.folder, "/home/user/projects/app");
   assert.equal(projectFor(projects, "srv", "/data/user/projects/other", paths), null);
-});
-
-test("a closed session stays hidden until it starts new work, unless a tab shows it", () => {
-  const closed = (busy, extra = {}) => info("ses_closed", { outcome: "succeeded", running: true,
-    time: { created: now, updated: now, idle: now, busy }, metadata: { herdr: { owner: "ses_closed", category: "work", closed: now } }, ...extra });
-  const empty = { all: [], preferred: new Map() };
-  assert.deepEqual(buildSessions(new Map([[null, [closed(now - 1)]]]), empty, [], now).rows, []);
-  assert.equal(buildSessions(new Map([[null, [closed(now + 1)]]]), empty, [], now).rows.length, 1);
-  const bindings = bindTerminals([terminal("t1", "ses_closed")], [], [], null);
-  assert.equal(buildSessions(new Map([[null, [closed(now - 1)]]]), bindings, [], now).rows.length, 1);
 });

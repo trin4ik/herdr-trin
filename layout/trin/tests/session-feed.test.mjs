@@ -30,13 +30,11 @@ test("one long poll per ready machine, immediate renewal, bounded backoff, and d
   assert.equal(calls[0].cmd, "python3");
   assert.equal(calls[0].opts.on, "remote");
   assert.equal(calls[0].opts.timeout, 20000);
-  assert.deepEqual(JSON.parse(calls[0].args[3]).notifyCategories, ["work"]);
-  feed.sync(ready, bindings, cx, [], ["work", "custom"]);
+  assert.deepEqual(Object.keys(JSON.parse(calls[0].args[3])), ["attached", "folders"]);
   calls[0].resolve({ code: 0, stdout: '{"ok":true,"sessions":["fixture"],"state":"cursor"}' });
   await tick();
   assert.equal(calls.length, 2);
   assert.equal(JSON.parse(calls[1].args[3]).state, "cursor");
-  assert.deepEqual(JSON.parse(calls[1].args[3]).notifyCategories, ["work", "custom"]);
   assert.deepEqual([...snapshots[0]], ["fixture"]);
   for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
     calls.at(-1).reject(Error("disconnect"));

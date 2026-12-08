@@ -22,7 +22,6 @@ DAY = 86_400_000
 PAGE_SIZE = 50
 MAX_PAGES = 40
 SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]+")
-CATEGORY_ID = re.compile(r"[a-z0-9._-]{1,64}")
 METRIC_EVENTS = {
     "session.usage.updated", "session.step.started", "session.step.ended", "session.step.failed",
     "session.compaction.ended", "session.revert.staged", "session.revert.cleared",
@@ -196,51 +195,47 @@ def session_path(sid):
     return "/api/session/" + sid
 
 
-def category(session):
-    # A subagent lives only inside its root session, whatever its metadata says.
-    if session["time"].get("archived") is not None or session.get("parentID"):
-        return None
+def listed(session):
+    # Subagents live inside their root session; archived ones are test stands.
+    return session["time"].get("archived") is None and not session.get("parentID")
+
+
+def closed_at(session):
     tag = (session.get("metadata") or {}).get("herdr")
     if isinstance(tag, dict) and tag.get("owner") == session["id"]:
-        value = tag.get("category")
-        if isinstance(value, str) and value.strip():
+        value = tag.get("closed")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             return value
-    return "work"
+    return None
 
 
-def move_session(api, sid, target):
-    if not isinstance(target, str) or not CATEGORY_ID.fullmatch(target):
-        raise Unavailable()
-    path = session_path(sid)
-    session = api.get(path)["data"]
-    if category(session) is None:
-        raise Unavailable()
+def set_closed(api, session, value):
+    # The update endpoint takes the complete metadata record: keep other keys.
+    # A copied annotation from another session is replaced, never extended.
     metadata = dict(session.get("metadata") or {})
-    old = metadata.get("herdr")
-    # The update endpoint takes the complete metadata record; preserve all its keys.
-    # A copied Herdr annotation belongs to the parent, so do not extend it.
-    owned = old if isinstance(old, dict) and old.get("owner") == sid else {}
-    metadata["herdr"] = {**owned, "owner": sid, "category": target}
-    api.request(path, payload={"metadata": metadata})
+    metadata["herdr"] = {"owner": session["id"], **({"closed": value} if value is not None else {})}
+    api.request(session_path(session["id"]), payload={"metadata": metadata})
 
 
 def close_session(api, sid, now):
-    # Closing hides the row until the session starts new work (time.busy).
-    # A finished result also counts as seen, as if the TUI had shown it.
-    path = session_path(sid)
-    session = api.get(path)["data"]
-    current = category(session)
-    if current is None:
+    # Closed: Background while it works or its result is unseen, then gone.
+    # A finished result is seen at the moment of closing.
+    session = api.get(session_path(sid))["data"]
+    if not listed(session):
         raise Unavailable()
-    metadata = dict(session.get("metadata") or {})
-    old = metadata.get("herdr")
-    owned = old if isinstance(old, dict) and old.get("owner") == sid else {}
-    metadata["herdr"] = {**owned, "owner": sid, "category": current, "closed": now}
-    api.request(path, payload={"metadata": metadata})
+    set_closed(api, session, now)
+    running = sid in api.get("/api/session/active")["data"]
     time_ = session.get("time") or {}
     idle = time_.get("idle")
-    if isinstance(idle, (int, float)) and idle > (time_.get("viewed") or 0):
-        api.request(path + "/view", payload={"idle": idle}, method="POST")
+    if not running and isinstance(idle, (int, float)) and idle > (time_.get("viewed") or 0):
+        api.request(session_path(sid) + "/view", payload={"idle": idle}, method="POST")
+
+
+def open_session(api, sid):
+    # Opening a closed session from the list puts it back in Work.
+    session = api.get(session_path(sid))["data"]
+    if listed(session) and closed_at(session) is not None:
+        set_closed(api, session, None)
 
 
 def delegated(api, sessions, active):
@@ -252,43 +247,15 @@ def delegated(api, sessions, active):
         except (OSError, Unavailable):
             continue
         seen = set()
-        while session and not category(session) and session.get("parentID") and len(seen) < 32:
+        while session and session.get("parentID") and len(seen) < 32:
             seen.add(session["id"])
             try:
                 session = find_session(api, sessions, session["parentID"])
             except (OSError, Unavailable):
                 session = None
-        if session and session["id"] != sid and category(session):
+        if session and session["id"] != sid and listed(session):
             result.add(session["id"])
     return result
-
-
-def view_session(api, sid):
-    # Closing a finished row without a terminal acknowledges its result, the
-    # same way opening it in a TUI would; the session itself is untouched.
-    path = session_path(sid)
-    idle = (api.get(path)["data"].get("time") or {}).get("idle")
-    if isinstance(idle, (int, float)):
-        api.request(path + "/view", payload={"idle": idle}, method="POST")
-
-
-def acknowledge_closed(api, sids):
-    # Closing a session's tab means its result is seen. A child session (an
-    # agent-started one) is never marked viewed by its TUI, so do it here.
-    # A tab closed while the session still runs leaves the later result unread.
-    if not sids:
-        return
-    active = api.get("/api/session/active")["data"]
-    for sid in sorted(sids):
-        if sid in active or not SESSION_ID.fullmatch(sid):
-            continue
-        try:
-            time_ = api.get(session_path(sid))["data"].get("time") or {}
-            idle = time_.get("idle")
-            if isinstance(idle, (int, float)) and idle > (time_.get("viewed") or 0):
-                api.request(session_path(sid) + "/view", payload={"idle": idle}, method="POST")
-        except (HTTPError, Unavailable):
-            continue
 
 
 def read_sessions(api, attached, now):
@@ -532,11 +499,12 @@ def counts(api, work, sessions, active, shells):
     return result
 
 
-def snapshot(api, attached, previous, events, now, notify_categories=frozenset({"work"})):
+def snapshot(api, attached, previous, events, now):
     end = api.deadline
     sessions, active = read_sessions(api, attached, now)
-    visible = {sid: s for sid, s in sessions.items() if s and category(s)}
-    work = {sid: s for sid, s in visible.items() if category(s) in notify_categories}
+    visible = {sid: s for sid, s in sessions.items() if s and listed(s)}
+    # Metrics only for sessions that can be in Work: open in a tab or not closed.
+    work = {sid: s for sid, s in visible.items() if sid in attached or closed_at(s) is None}
     api.deadline = min(end, time.monotonic() + 1)
     shells = shells_for_work(api, previous.get("shells"), events, now) if work else {"items": []}
     activity = counts(api, work, sessions, active, shells)
@@ -551,12 +519,9 @@ def snapshot(api, attached, previous, events, now, notify_categories=frozenset({
         row.update(title=short(session.get("title")), running=sid in busy,
                    time={k: v for k, v in session["time"].items() if k in ("created", "updated", "busy", "idle", "viewed", "archived")},
                    location={"directory": session["location"].get("directory")})
-        tag = category(session)
-        if tag:
-            row["metadata"] = {"herdr": {"category": tag, "owner": sid}}
-            closed = ((session.get("metadata") or {}).get("herdr") or {}).get("closed")
-            if isinstance(closed, (int, float)) and not isinstance(closed, bool):
-                row["metadata"]["herdr"]["closed"] = closed
+        closed = closed_at(session)
+        if closed is not None:
+            row["metadata"] = {"herdr": {"owner": sid, "closed": closed}}
         if sid in work:
             saved = cache[sid]
             duration = saved.get("duration", {})
@@ -579,20 +544,14 @@ def follow(api, request, started):
     previous = request.get("state") or {}
     same_service = previous.get("identity") == api.identity
     attached = set(request.get("attached", []))
-    notify_categories = sorted({value for value in request.get("notifyCategories", ["work"])
-                                if isinstance(value, str) and CATEGORY_ID.fullmatch(value)})
     work_ids = set(previous.get("metrics", {}))
-    if same_service:
-        acknowledge_closed(api, set(previous.get("attached", [])) - attached)
     events = set()
     with subscribe(api) as (response, sock):
-        if (same_service and previous.get("attached") == sorted(attached)
-                and previous.get("notifyCategories") == notify_categories):
+        if same_service and previous.get("attached") == sorted(attached):
             events = wait_events(response, sock, started + 15, work_ids)
-        rows, state = snapshot(api, attached, previous if same_service else {}, events,
-                               int(time.time() * 1000), frozenset(notify_categories))
+        rows, state = snapshot(api, attached, previous if same_service else {}, events, int(time.time() * 1000))
     return {"ok": True, "sessions": rows, "paths": real_paths(rows, request.get("folders", [])),
-            "state": {**state, "identity": api.identity, "attached": sorted(attached), "notifyCategories": notify_categories}}
+            "state": {**state, "identity": api.identity, "attached": sorted(attached)}}
 
 
 def real_paths(rows, folders):
@@ -640,14 +599,11 @@ def main():
         started = time.monotonic()
         request = json.loads("".join(sys.argv[1:]))
         api = API(started + 19)
-        if request.get("action") == "move":
-            move_session(api, request["sessionID"], request["category"])
-            result = {"ok": True}
-        elif request.get("action") == "close":
+        if request.get("action") == "close":
             close_session(api, request["sessionID"], int(time.time() * 1000))
             result = {"ok": True}
-        elif request.get("action") == "view":
-            view_session(api, request["sessionID"])
+        elif request.get("action") == "open":
+            open_session(api, request["sessionID"])
             result = {"ok": True}
         else:
             if request.get("state"):

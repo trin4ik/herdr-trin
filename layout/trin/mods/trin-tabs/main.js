@@ -22,9 +22,9 @@ export default class Tabs extends View {
         const command = await nextCommand();
         if (this.closed) return;
         if (command.startsWith("tab-")) this.navigate(command);
-        else if (command === "close-current") this.closeOrHide();
+        else if (command === "close-current") this.closeTab();
         else if (command.startsWith("close--")) {
-          try { this.closeOrHide(decodeURIComponent(command.slice(7))); } catch { /* Invalid encoded ID. */ }
+          try { this.closeTab(decodeURIComponent(command.slice(7))); } catch { /* Invalid encoded ID. */ }
         }
       }
     });
@@ -33,7 +33,7 @@ export default class Tabs extends View {
   close() { this.drag = null; this.closed = true; }
 
   visible(space) {
-    return (space?.tabs ?? []).filter(t => !t.settled);
+    return space?.tabs ?? [];
   }
 
   workspaceSpace(list, state) {
@@ -56,38 +56,31 @@ export default class Tabs extends View {
     if (shown[index]) run("tab.select", { id: shown[index].id });
   }
 
-  closeOrHide(id) {
+  // Closing a tab closes it. An OpenCode tab is only a window onto a server
+  // session, so its session is closed too and keeps any work on the server.
+  closeTab(id) {
     const list = spaces();
     const state = shared("trin.projects.v1"), workspace = this.workspaceSpace(list, state);
     const space = workspace?.active ? workspace : null;
     const tab = id ? (state ? space?.tabs : list.flatMap(s => s.tabs))?.find(t => t.id === id)
       : space?.tabs.find(t => t.active);
-    if (!tab || tab.settled) return;
-    // An OpenCode tab is only a window: its server keeps the session's work
-    // going, so closing it always closes it and the session's row with it.
-    const sessions = this.openSessions(tab.id);
-    if (sessions) {
-      run("tab.close", { id: tab.id });
-      for (const target of sessions) run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify(target))}`);
-      return;
-    }
-    run(tab.status === "working" || tab.status === "blocked" ? "tab.settle" : "tab.close", { id: tab.id });
+    if (!tab) return;
+    const sessions = this.tabSessions(tab.id);
+    // Sessions closes every tab of the session, this one included.
+    if (!sessions.length) run("tab.close", { id: tab.id });
+    for (const target of sessions) run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify(target))}`);
   }
 
-  openSessions(tab) {
+  tabSessions(tab) {
     const addresses = new Set(panes().filter(p => p.tab === tab && p.terminal).map(p => p.terminal));
-    let opencode = false;
     const result = [];
     for (const terminal of terminals()) {
-      if (!addresses.has(terminal.address) || terminal.state !== "live") continue;
-      const programs = [terminal.foreground?.name, terminal.foreground?.argv?.[0], terminal.report?.app, terminal.status?.app];
-      if (!programs.some(name => name?.split(/[\\/]/).at(-1) === "opencode")) continue;
-      opencode = true;
       const sessionID = terminal.labels?.["opencode.session"];
+      if (!addresses.has(terminal.address) || terminal.state !== "live" || !/^ses[A-Za-z0-9_-]+$/.test(sessionID ?? "")) continue;
       const machine = terminal.machine ?? (terminal.address.includes("/") ? terminal.address.split("/")[0] : null);
-      if (/^ses[A-Za-z0-9_-]+$/.test(sessionID ?? "")) result.push({ machine, sessionID });
+      result.push({ machine, sessionID });
     }
-    return opencode ? result : null;
+    return result;
   }
 
   cancelDrag(cx) {
@@ -136,10 +129,7 @@ export default class Tabs extends View {
     const all = spaces().find(s => s.id === d.space)?.tabs ?? [];
     const current = this.visible({ tabs: all });
     if (current.map(t => t.id).join("|") === d.ids.join("|")) {
-      if (!d.active) {
-        this.coveredTab = null;
-        run("tab.select", { id: d.id });
-      }
+      if (!d.active) run("tab.select", { id: d.id });
       else if (d.to !== d.from) run("tab.move", { id: d.id, index: all.findIndex(t => t.id === d.ids[d.to]) + 1 });
     }
     cx.notify();
@@ -206,12 +196,9 @@ export default class Tabs extends View {
     };
     const shown = this.visible(space);
     const root = layout();
-    const bodyStack = find(root, "session-body"), current = space?.tabs.find(tab => tab.active);
-    // Native attention can un-settle a tab so its button comes back.
-    // Keep the terminal covered until the user selects it.
-    if (current?.settled) this.coveredTab = current.id;
-    else if (current?.id !== this.coveredTab || bodyStack?.active === "work-body") this.coveredTab = null;
-    const covered = Boolean(this.coveredTab || (space?.tabs.length && !shown.length) || (space && !space.active && projects));
+    const bodyStack = find(root, "session-body");
+    // A selected project whose Space is not on screen shows a placeholder.
+    const covered = Boolean(space && !space.active && projects);
     const want = covered ? "hidden-tabs-empty" : "work-body";
     if (bodyStack && bodyStack.active !== want) run("layout.select", { stack: "session-body", child: want });
     this.widths ??= new Map();
@@ -245,7 +232,7 @@ export default class Tabs extends View {
         .child(div().min_w(0).flex_shrink(1).max_w(170).truncate().tooltip(name).child(name))
         .child(div().id(ghost ? "tab-drag-close" : `close-${c.id}`).flex_none().text_color(t.dim)
           .tooltip(running ? "Скрыть вкладку, не останавливая работу" : "Закрыть вкладку")
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.cancelDrag(cx); this.closeOrHide(c.id); })
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.cancelDrag(cx); this.closeTab(c.id); })
           .child(svg("mods/pane/close.svg").size(12)));
     };
     const sidebar = find(root, "sidebar"), w = window();

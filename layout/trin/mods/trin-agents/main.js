@@ -4,21 +4,19 @@ import { v_flex, h_flex } from "gpui-base";
 import { terminals, panes, spaces, machines, focused, run, notify, theme, shared, setShared, setAgentOrder,
   setBadge, layout, checking, nextCommand, props, openOverlay, closeOverlay, window } from "herdr";
 import { bindTerminals } from "./binding.js";
-import { buildSessions, openingSpace, PendingOpens, projectFor, sameProjection, SESSIONS_KEY } from "./sessions.js";
+import { buildSessions, LISTS, openingSpace, PendingOpens, projectFor, sameProjection, SESSIONS_KEY } from "./sessions.js";
 import { bridgeRequest, SessionFeed } from "./feed.js";
 import { WorkingClock } from "./metrics.js";
 import { modelDescription, spaceAvatar, statusIndicator, sessionDetails } from "./appearance.js";
 import { parseOrder, orderedSessions, moveSession } from "./order.js";
-import { BUILTINS, CATEGORIES_KEY, categoryMove, categoryStats } from "./categories.js";
-import { initCategoryMenu, renderCategoryMenu } from "./category-menu.js";
-import { categorySwitch } from "./category-switch.js";
 
 const ORDER_KEY = "sessions.order";
 const DRAG_THRESHOLD = 4;
 const COMPLETION_BLUE = "#3b82f6";
 const STATUS_LABELS = { working: "В работе", idle: "Ожидает", done: "Готово", blocked: "Нужно ваше действие", failed: "Ошибка" };
 const projectState = () => shared("trin.projects.v1");
-const pendingMoves = new Set();
+const CLOSE_GRACE = 30000;
+const closeCommand = target => `trin-agents.close-session--${encodeURIComponent(JSON.stringify(target))}`;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -46,20 +44,20 @@ function selectProject(space) {
 export default class Agents extends View {
   init(_props, cx) {
     this.menu = props()?.sessionMenu;
-    this.categoryMenu = props()?.categoryMenu;
-    if (this.menu || this.categoryMenu) {
-      initCategoryMenu(this, cx);
+    if (this.menu) {
+      this.menuFocus = cx.focus_handle();
+      this.menuFocus.focus();
       return;
     }
-    this.category = "work";
+    this.list = "work";
+    this.closing = new Map();
     this.order = parseOrder(localStorage.getItem(ORDER_KEY) ?? localStorage.getItem("pins"));
     this.lastActiveSpaces = new Map();
     this.opening = new PendingOpens();
     this.clock = new WorkingClock();
     this.data = [];
     this.rows = [];
-    this.categories = BUILTINS;
-    this.stats = categoryStats([]);
+    this.counts = { work: 0, background: 0 };
     this.live = !checking();
     if (!this.live) return;
     this.feed = new SessionFeed(cx => this.refresh(cx, true));
@@ -68,9 +66,8 @@ export default class Agents extends View {
       while (!this.closed) {
         const command = await nextCommand();
         if (this.closed) return;
-        if (command === "show-working") this.chooseCategory("work", cx);
-        if (command === "show-background") this.chooseCategory("background", cx);
-        if (command.startsWith("show-category--")) this.chooseCategory(command.slice("show-category--".length), cx);
+        if (command === "show-working") this.chooseList("work", cx);
+        if (command === "show-background") this.chooseList("background", cx);
         if (command.startsWith("close-session--")) {
           let target;
           try { target = JSON.parse(decodeURIComponent(command.slice("close-session--".length))); } catch { continue; }
@@ -105,41 +102,55 @@ export default class Agents extends View {
       if (space.active) this.lastActiveSpaces.set(space.machine ?? null, space.id);
     }
     const hosts = machines(), projects = projectState()?.projects ?? [];
-    this.categoryStorage = shared(CATEGORIES_KEY);
-    const custom = this.categoryStorage?.categories ?? [];
-    const categorySignature = JSON.stringify(custom), categoriesChanged = categorySignature !== this.categorySignature;
-    const signature = JSON.stringify([hosts, bindings.all, projects, categorySignature]);
+    const signature = JSON.stringify([hosts, bindings.all, projects]);
     const topologyChanged = signature !== this.topology;
-    if (categoriesChanged) {
-      this.categorySignature = categorySignature;
-      this.categories = [...BUILTINS, ...custom];
-      const known = id => this.categories.some(category => category.id === id);
-      if (!known(this.category)) { this.category = "background"; this.drag = null; }
-      if (!known(this.customCategory)) this.customCategory = null;
-    }
     if (topologyChanged) {
       this.topology = signature;
-      this.feed.sync(hosts, bindings, cx, projects, this.categories.filter(category => category.notify).map(category => category.id));
+      this.feed.sync(hosts, bindings, cx, projects);
     }
-    if (topologyChanged || fromBridge) this.applySnapshot(bindings, projects, now, cx, categoriesChanged);
+    if (topologyChanged || fromBridge) this.applySnapshot(bindings, projects, now, cx);
     this.syncClock(now, cx);
   }
 
-  applySnapshot(bindings, projects, now, cx, categoriesChanged) {
-    const { rows, projection } = buildSessions(this.feed.snapshots, bindings, projects, now, this.feed.paths, this.categories);
+  // A close is shown at once; the server snapshot confirms it a moment later.
+  snapshots(now) {
+    if (!this.closing.size) return this.feed.snapshots;
+    const result = new Map();
+    for (const [machine, sessions] of this.feed.snapshots) {
+      result.set(machine, sessions.map(session => {
+        const pending = this.closing.get(`${machine ?? ""}/${session.id}`);
+        if (!pending) return session;
+        const closed = session.metadata?.herdr?.owner === session.id ? session.metadata.herdr.closed : null;
+        if (now > pending.until || closed >= pending.closed) {
+          this.closing.delete(`${machine ?? ""}/${session.id}`);
+          return session;
+        }
+        const time = session.running ? session.time : { ...session.time, viewed: session.time?.idle };
+        return { ...session, time, metadata: { herdr: { owner: session.id, closed: pending.closed } } };
+      }));
+    }
+    return result;
+  }
+
+  applySnapshot(bindings, projects, now, cx) {
+    const { rows, projection } = buildSessions(this.snapshots(now), bindings, projects, now, this.feed.paths);
     if (!sameProjection(projection, shared(SESSIONS_KEY))) setShared(SESSIONS_KEY, projection);
     const signature = JSON.stringify(rows);
     if (this.dataSignature !== signature) {
       this.dataSignature = signature;
       this.data = rows;
-      this.stats = categoryStats(rows);
-      if (this.badge !== this.stats.badge) {
-        this.badge = this.stats.badge;
-        setBadge(this.badge);
+      this.counts = { work: 0, background: 0 };
+      for (const row of rows) this.counts[row.list]++;
+      this.backgroundRunning = rows.some(row => row.list === "background" && row.status === "working");
+      const attention = rows.filter(row => row.attention).length;
+      const badge = attention ? String(attention) : null;
+      if (this.badge !== badge) {
+        this.badge = badge;
+        setBadge(badge);
       }
       this.notifying = rows.filter(row => row.notify);
       this.updateRows(cx);
-    } else if (categoriesChanged) this.updateRows(cx);
+    }
   }
 
   syncClock(now, cx) {
@@ -159,7 +170,7 @@ export default class Agents extends View {
   }
 
   updateRows(cx) {
-    this.rows = orderedSessions(this.data.filter(row => row.category === this.category), this.order);
+    this.rows = orderedSessions(this.data.filter(row => row.list === this.list), this.order);
     if (this.drag && !this.rows.some(row => row.id === this.drag.id)) this.drag = null;
     const order = this.rows.map(row => row.terminal?.address).filter(Boolean);
     const signature = JSON.stringify(order);
@@ -170,10 +181,9 @@ export default class Agents extends View {
     cx.notify();
   }
 
-  chooseCategory(category, cx) {
-    if (category === this.category || !this.categories.some(item => item.id === category)) return;
-    this.category = category;
-    if (!BUILTINS.some(item => item.id === category)) this.customCategory = category;
+  chooseList(list, cx) {
+    if (list === this.list || !LISTS.some(item => item.id === list)) return;
+    this.list = list;
     this.drag = null;
     this.updateRows(cx);
     this.syncClock(Date.now(), cx);
@@ -215,64 +225,28 @@ export default class Agents extends View {
     if (!this.opening.begin(row.id, now)) return;
     selectProject(space.id);
     run("tab.new", { space: space.id, folder, argv: ["opencode", "--session", sessionID] });
+    // Opened again: it belongs to Work, even after its tab is later replaced.
+    if (row.list === "background") bridgeRequest(machine, { action: "open", sessionID }).catch(() => {});
   }
 
-  closeSession(_cx) {
-    // The menu is its own view; the Sessions panel owns the feed and does the work.
-    const { machine, sessionID, tab } = this.menu;
-    closeOverlay(props().overlay);
-    run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify({ machine, sessionID, tab }))}`);
-  }
-
-  // Closing a session closes its tab (the OpenCode server keeps any work
-  // running) and hides the row until the session starts new work.
-  dismiss({ machine = null, sessionID, tab }, cx) {
-    if (typeof sessionID !== "string" || !this.feed) return;
-    if (tab) run("tab.close", { id: tab });
-    const session = this.feed.snapshots.get(machine)?.find(item => item.id === sessionID);
-    if (session?.metadata?.herdr?.owner === sessionID) {
-      session.metadata.herdr.closed = Date.now();
-      this.refresh(cx, true);
-    }
-    cx.spawn(async () => {
+  // Closing a session closes every tab showing it. Its work goes on on the
+  // server; the list shows it in Background until it finishes and is seen.
+  dismiss({ machine = null, sessionID }, cx) {
+    if (typeof sessionID !== "string") return;
+    const id = `${machine ?? ""}/${sessionID}`, now = Date.now();
+    const tabs = new Set(currentBindings(spaces()).all
+      .filter(binding => binding.machine === machine && binding.sessionID === sessionID && binding.tab).map(binding => binding.tab));
+    for (const tab of tabs) run("tab.close", { id: tab });
+    if (!this.feed) return;
+    this.closing.set(id, { closed: now, until: now + CLOSE_GRACE });
+    this.applySnapshot(currentBindings(spaces()), projectState()?.projects ?? [], now, cx);
+    cx.spawn(async cx => {
       try {
         await bridgeRequest(machine, { action: "close", sessionID });
       } catch {
+        this.closing.delete(id);
         sessionError("Не удалось закрыть сессию.");
-      }
-    });
-  }
-
-  moveCategory(row, target, cx, fromMenu = false) {
-    if (!row) return;
-    const categories = [...BUILTINS, ...(shared(CATEGORIES_KEY)?.categories ?? [])];
-    const request = categoryMove(row, target, categories);
-    if (!request) {
-      if (fromMenu) sessionError("Эта категория больше недоступна.");
-      return;
-    }
-    this.runSessionAction(cx, row.id, () => bridgeRequest(row.machine, request), "Не удалось перенести сессию.", fromMenu);
-  }
-
-  runSessionAction(cx, id, action, failure, fromMenu) {
-    if (pendingMoves.has(id)) return;
-    pendingMoves.add(id);
-    if (fromMenu) {
-      this.moving = true;
-      cx.notify();
-    }
-    cx.spawn(async cx => {
-      try {
-        await action();
-        if (fromMenu && !this.closed) closeOverlay(props().overlay);
-      } catch {
-        sessionError(failure);
-      } finally {
-        pendingMoves.delete(id);
-        if (fromMenu && !this.closed) {
-          this.moving = false;
-          cx.notify();
-        }
+        if (!this.closed) this.refresh(cx, true);
       }
     });
   }
@@ -283,16 +257,15 @@ export default class Agents extends View {
     if (redraw) cx.notify();
   }
 
-  dragTarget(event, id, cx, category = null) {
+  dragTarget(event, id, cx) {
     const drag = this.drag;
     if (!drag) return;
     const { x, y } = event.position;
     const active = drag.active || Math.hypot(x - drag.start.x, y - drag.start.y) >= DRAG_THRESHOLD;
     const over = active && id !== drag.id ? id : null;
     const after = Boolean(over && event.local_position && event.bounds && event.local_position.y >= event.bounds.height / 2);
-    const to = active && category !== drag.category ? category : null;
-    if (active !== drag.active || over !== drag.over || after !== drag.after || to !== drag.to) {
-      Object.assign(drag, { active, over, after, to });
+    if (active !== drag.active || over !== drag.over || after !== drag.after) {
+      Object.assign(drag, { active, over, after });
       cx.notify();
     }
   }
@@ -308,14 +281,13 @@ export default class Agents extends View {
       .on_mouse_down("left", (event, cx) => {
         cx.stop_propagation();
         this.cancelDrag(cx);
-        this.drag = { id, category: row.category, start: event.position, active: false, over: null, after: false, to: null };
+        this.drag = { id, start: event.position, active: false, over: null, after: false };
       })
       .on_mouse_down("right", (_event, cx) => {
         cx.stop_propagation();
         this.cancelDrag(cx);
-        openOverlay({ mod: "trin-agents", kind: "popup", width: 250, props: { sessionMenu: {
-          id, machine: row.machine, sessionID: row.sessionID, category: row.category, categories: this.categories,
-          tab: row.terminal?.tab ?? null,
+        openOverlay({ mod: "trin-agents", kind: "popup", width: 200, props: { sessionMenu: {
+          machine: row.machine, sessionID: row.sessionID,
         } } });
       })
       .on_mouse_move((event, cx) => {
@@ -371,9 +343,54 @@ export default class Agents extends View {
         this.clock.value(row.id), row.id)));
   }
 
+  renderMenu(t) {
+    const close = () => {
+      closeOverlay(props().overlay);
+      run(closeCommand(this.menu));
+    };
+    return v_flex().id("session-menu").track_focus(this.menuFocus).p(5).bg(t.popover).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") closeOverlay(props().overlay);
+        else if (e.key === "enter") close();
+        else return;
+        cx.stop_propagation();
+      })
+      .child(h_flex().id("session-close").h(32).px(9).rounded(6).items_center().bg(t.selected).text_color(t.foreground)
+        .hover(el => el.bg(t.hover)).cursor_pointer().on_click(close).child("Закрыть"));
+  }
+
+  listSwitch(t, collapsed) {
+    const label = ({ id, name }) => `${name} ${this.counts[id]}`;
+    const spinner = size => svg("mods/workspace-chrome/spinner.svg").size(size).flex_none().text_color(t.working).spin(900);
+    if (collapsed) {
+      const other = LISTS.find(item => item.id !== this.list), current = LISTS.find(item => item.id === this.list);
+      const tip = `${label(current)}\nЩелчок — ${label(other)}`;
+      return h_flex().h(32).flex_none().items_center().justify_center()
+        .child(h_flex().id("sessions-switch-mode").size(28).gap(2).rounded(5).items_center().justify_center().cursor_pointer()
+          .text_size(11).text_color(t.muted).font_semibold()
+          .when(this.list !== "work", el => el.bg(t.selected).text_color(t.foreground)).hover(el => el.bg(t.hover))
+          .tooltip(tip).accessibility_label(tip)
+          .on_click((_e, cx) => this.chooseList(other.id, cx))
+          .child(current.name[0])
+          .when(this.backgroundRunning, el => el.child(spinner(9))));
+    }
+    const pill = item => {
+      const selected = item.id === this.list;
+      return h_flex().id(`sessions-${item.id}`).h(26).flex_1().min_w(0).px(4).gap(3).rounded(5)
+        .items_center().justify_center().cursor_pointer().text_color(selected ? t.foreground : t.muted)
+        .when(selected, el => el.bg(t.selected).font_semibold())
+        .when(!selected, el => el.hover(s => s.bg(t.hover)))
+        .accessibility_label(label(item))
+        .on_click((_e, cx) => this.chooseList(item.id, cx))
+        .child(div().min_w(0).truncate().child(label(item)))
+        .when(item.id === "background" && this.backgroundRunning, el => el.child(spinner(10)));
+    };
+    return h_flex().w_full().px(8).pb(5).gap(4).flex_none().text_size(11).children(LISTS.map(pill));
+  }
+
   render(cx) {
     const t = theme();
-    if (this.menu || this.categoryMenu) return renderCategoryMenu(this, t);
+    if (this.menu) return this.renderMenu(t);
     if (cx) this.queueRefresh(cx);
     const collapsed = narrow();
     return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
@@ -382,12 +399,12 @@ export default class Agents extends View {
       .on_hover((over, cx) => { if (!over) this.cancelDrag(cx); })
       .when(!collapsed, el => el.child(h_flex().id("sessions-title").h(28).flex_none().pl(16).pr(10).items_center()
         .text_size(11).text_color(t.dim).child("Сессии")))
-      .child(categorySwitch(this, t, collapsed))
+      .child(this.listSwitch(t, collapsed))
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar()
         .when(!collapsed, el => el.mode("always"))
         .on_mouse_down_out((_e, cx) => this.cancelDrag(cx))
         .when(!collapsed && !this.rows.length, el => el.child(div().px(4).text_size(12).text_color(t.muted)
-          .child("В этой категории нет сессий.")))
+          .child(this.list === "work" ? "Нет рабочих сессий." : "Нет фоновых сессий.")))
         .children(this.rows.map(row => this.sortable(this.row(row, t, collapsed), row, t))))
       .when(collapsed, el => el.child(h_flex().h(28).items_center().justify_center()
         .child(div().id("collapse").size(28).flex().items_center().justify_center().rounded(6).text_color(t.dim)

@@ -1,16 +1,31 @@
 // Join authoritative OpenCode snapshots with windows and project registry data.
 import { sessionAddress } from "./binding.js";
-import { BUILTINS } from "./categories.js";
 
 export const SESSIONS_KEY = "trin.sessions.v2";
 export const DAY = 24 * 60 * 60 * 1000;
+export const LISTS = Object.freeze([
+  Object.freeze({ id: "work", name: "Рабочие" }),
+  Object.freeze({ id: "background", name: "Фоновые" }),
+]);
 
-export function sessionCategory(session) {
-  // A subagent lives only inside its root session, whatever its metadata says.
-  if (session.time?.archived != null || session.parentID) return null;
+// The whole rule for the left list, in one place:
+// - subagents and archived sessions (test stands) are never listed;
+// - a session open in a tab is in Work;
+// - a session the person closed is in Background while it still works or
+//   has a result they have not seen, and is gone after that;
+// - any other session is in Work while it works or has an unseen result.
+export function closedAt(session) {
   const tag = session.metadata?.herdr;
-  if (tag?.owner === session.id && typeof tag.category === "string" && tag.category.trim()) return tag.category;
-  return "work";
+  return tag?.owner === session.id && Number.isFinite(tag.closed) ? tag.closed : null;
+}
+
+export function sessionList(session, open) {
+  if (session.parentID || session.time?.archived != null) return null;
+  if (open) return "work";
+  const time = session.time ?? {};
+  const unread = Boolean(session.outcome) && time.idle > (time.viewed ?? 0);
+  if (!session.running && !unread) return null;
+  return closedAt(session) == null ? "work" : "background";
 }
 
 function directory(path) {
@@ -36,31 +51,21 @@ export function projectFor(projects, machine, folder, paths = {}) {
   return best;
 }
 
-export function buildSessions(snapshots, bindings, projects, now, paths = new Map(), categories = BUILTINS) {
+export function buildSessions(snapshots, bindings, projects, now, paths = new Map()) {
   const rows = new Map(), titles = new Map();
-  const byCategory = new Map(categories.map(item => [item.id, item]));
   for (const [machine, sessions] of snapshots) for (const session of sessions) {
     const id = sessionAddress(machine, session.id);
     const title = session.title || "OpenCode";
     titles.set(id, title);
-    const terminal = bindings.preferred.get(id), tagged = sessionCategory(session);
-    if (!tagged) continue;
-    const { id: category, notify } = byCategory.get(tagged) ?? byCategory.get("background");
-    const time = session.time ?? {};
-    const recent = [time.idle, time.created, time.updated].some(stamp => Number.isFinite(stamp) && stamp >= now - DAY);
+    const terminal = bindings.preferred.get(id);
+    const list = sessionList(session, Boolean(terminal));
+    if (!list) continue;
+    const notify = list === "work", time = session.time ?? {};
     const unseen = time.idle > (time.viewed ?? 0) && !terminal?.focused;
-    // The built-in work inbox keeps unread results. The other categories
-    // keep recent sessions regardless of their notification setting.
-    // Closing (tab or row menu) hides it until the session starts new work.
-    const closed = session.metadata?.herdr?.owner === session.id ? session.metadata.herdr.closed : null;
-    const dismissed = Number.isFinite(closed) && !(time.busy > closed);
-    const shown = terminal || (!dismissed && (session.running
-      || (category === "work" ? unseen && Boolean(session.outcome) : recent)));
-    if (!shown) continue;
     const folder = session.location?.directory;
-    const status = session.running ? (notify && terminal?.blocked ? "blocked" : "working")
+    const status = session.running ? (terminal?.blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
-    rows.set(id, { id, sessionID: session.id, machine, folder, category, notify, terminal, title, status,
+    rows.set(id, { id, sessionID: session.id, machine, folder, list, notify, terminal, title, status,
       attention: notify && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
       project: projectFor(projects, machine, folder, paths.get(machine)), metrics: notify ? session.metrics : null });
   }

@@ -41,7 +41,7 @@ function fixture(width = 268) {
     const task = { callback, cancel() { this.canceled = true; } };
     return task;
   } } };
-  const spaces = [{ id: "space", name: "Herdr", active: true, machine: null, tabs: [{ id: "tab", settled: true }] }];
+  const spaces = [{ id: "space", name: "Herdr", active: true, machine: null, tabs: [{ id: "tab" }] }];
   const terminals = [], panes = [], commands = [], badges = [], writes = [], storage = {};
   const t = { accent: "#8ab4f8", chrome: "#101112", selected: "#25272b", muted: "#999999", dim: "#777777",
     idle: "#777777", working: "#d9bc65", blocked: "#e09080", done: "#8cb383" };
@@ -57,7 +57,7 @@ function fixture(width = 268) {
     localStorage: { getItem: key => storage[key] ?? null, setItem: (key, value) => { storage[key] = value; } },
     run: (name, args) => commands.push({ name, args }), openOverlay: spec => commands.push({ name: "overlay", args: spec }),
   };
-  vm.runInNewContext(["order", "metrics", "tooltips", "appearance", "binding", "categories", "category-menu", "category-switch", "sessions", "main"]
+  vm.runInNewContext(["order", "metrics", "tooltips", "appearance", "binding", "sessions", "main"]
     .map(name => read(`trin-agents/${name}.js`)).join("\n") + "\nthis.Panel = Agents;", context);
   const panel = new context.Panel();
   panel.init({}, cx);
@@ -74,113 +74,72 @@ function fixture(width = 268) {
     node.handlers["on_mouse_down:left"](mouse(10), cx);
     node.handlers["on_mouse_up:left"](mouse(10), cx);
   };
-  return { cx, panel, setSessions, attach, commands, badges, writes, storage, context, t, spaces, click, shared, actions, tasks };
+  return { cx, panel, setSessions, attach, terminals, panes, commands, badges, writes, storage, context, t, spaces, click, shared, actions, tasks };
 }
 
-test("pills count each category, only work gets metrics and attention, and render never writes shared", () => {
+const closedBy = (name, closed = now) => ({ herdr: { owner: `ses_${name}`, closed } });
+
+test("Work and Background pills count rows; only Work gets metrics and attention; render never writes shared", () => {
   const f = fixture();
   f.attach("done"); f.attach("done", "t2");
-  f.setSessions([session("done", { outcome: "succeeded" }), session("quiet", {
-    running: true, metadata: { herdr: { category: "background", owner: "ses_quiet" } },
-  })]);
+  f.setSessions([
+    session("done", { outcome: "succeeded" }),
+    session("away", { running: true, metadata: closedBy("away"), metrics: { meta: { modelID: "m" } } }),
+    session("seen", { outcome: "succeeded", metadata: closedBy("seen"), time: { created: now, idle: now, viewed: now } }),
+    session("child", { parentID: "ses_done", running: true }),
+    session("stand", { time: { created: now, idle: now, archived: now } }),
+  ]);
   assert.deepEqual(f.badges, ["1"]);
   f.panel.live = true;
   let root = f.panel.render(f.cx);
-  assert.equal(text(byID(root, "sessions-work")), "Рабочие1");
-  const quietPill = byID(root, "sessions-background");
-  assert.equal(text(quietPill), "Фоновые1");
-  assert.ok(nodes(quietPill).some(n => n.attrs.asset?.[0] === "mods/workspace-chrome/spinner.svg"));
+  assert.equal(text(byID(root, "sessions-work")), "Рабочие 1");
+  const background = byID(root, "sessions-background");
+  assert.equal(text(background), "Фоновые 1");
+  assert.ok(nodes(background).some(n => n.attrs.asset?.[0] === "mods/workspace-chrome/spinner.svg"));
   const writes = [...f.writes];
   f.panel.refreshTask.callback(f.cx);
   assert.deepEqual(f.writes, writes);
   assert.equal(byID(root, rowID("done")).attrs.bg[0], "#3b82f630");
-  assert.equal(byID(root, "hidden-sessions"), undefined);
-  quietPill.handlers.on_click({}, f.cx);
+  background.handlers.on_click({}, f.cx);
   root = f.panel.render();
-  const quiet = byID(root, rowID("quiet"));
-  assert.ok(quiet);
-  assert.equal(byID(quiet, `agent-${key("quiet")}-model`), undefined);
-  quiet.handlers["on_mouse_down:right"]({}, f.cx);
-  assert.equal(f.commands.at(-1).args.props.sessionMenu.category, "background");
+  assert.deepEqual(byID(root, "ag-list").childNodes.map(n => n.attrs.id[0]), [rowID("away")]);
+  assert.equal(byID(root, `agent-${key("away")}-model`), undefined);
   assert.deepEqual(f.badges, ["1"], "switching lists does not alter the Dock badge");
 });
 
-test("a custom choice adds a pill; menu and drop move to the requested category", async () => {
+test("closing closes every tab of the session, moves a working one to Background at once and asks the server", async () => {
   const f = fixture();
-  const { cx, panel } = f;
-  f.shared["trin.categories.v1"] = { status: "ready", machine: null, categories: [
-    { id: "robot", name: "Роботы", emoji: "🤖", notify: false },
-    { id: "priority", name: "Важные", notify: true },
-  ] };
-  f.setSessions([session("work", { running: true }), session("bot", { running: true,
-    metadata: { herdr: { category: "robot", owner: "ses_bot" } } })]);
-  assert.equal(byID(panel.render(), "sessions-robot"), undefined);
-  byID(panel.render(), "sessions-category-menu").handlers.on_click({}, cx);
-  f.context.props = () => f.commands.at(-1).args.props;
-  const categoryMenu = new f.context.Panel();
-  categoryMenu.init({}, cx);
-  const robotChoice = byID(categoryMenu.render(), "menu-choose-robot");
-  assert.equal(text(robotChoice), "🤖 Роботы 1");
-  robotChoice.handlers.on_click({}, cx);
-  assert.equal(f.commands.at(-1).name, "trin-agents.show-category--robot");
-  panel.chooseCategory("robot", cx);
-  const custom = byID(panel.render(), "sessions-robot");
-  assert.equal(custom.attrs.bg[0], f.t.selected);
-  assert.ok(nodes(custom).some(n => n.attrs.spin));
-  assert.equal(byID(panel.render(), rowID("work")), undefined);
-  byID(panel.render(), rowID("bot")).handlers["on_mouse_down:right"]({}, cx);
-  const sessionMenu = new f.context.Panel();
-  sessionMenu.init({}, cx);
-  byID(sessionMenu.render(), "menu-move").handlers.on_click({}, cx);
-  const targets = sessionMenu.render();
-  assert.equal(byID(targets, "menu-move-robot"), undefined);
-  assert.ok(byID(targets, "menu-move-work"));
-  assert.ok(byID(targets, "menu-move-background"));
-  byID(targets, "menu-move-priority").handlers.on_click({}, cx);
+  f.attach("busy"); f.attach("busy", "t2");
+  f.setSessions([session("busy", { running: true })]);
+  byID(f.panel.render(), rowID("busy")).handlers["on_mouse_down:right"](mouse(10), f.cx);
+  const menu = f.commands.at(-1).args.props.sessionMenu;
+  assert.equal(JSON.stringify(menu), JSON.stringify({ machine: null, sessionID: "ses_busy" }));
+  f.commands.length = 0;
+  f.panel.dismiss(menu, f.cx);
   await Promise.all(f.tasks);
-
-  panel.chooseCategory("work", cx);
-  byID(panel.render(), rowID("work")).handlers["on_mouse_down:left"](mouse(70), cx);
-  byID(panel.render(), "sessions-robot").handlers.on_mouse_move(mouse(32), cx);
-  const drop = byID(panel.render(), "sessions-robot");
-  assert.equal(drop.attrs.bg[0], f.t.selected);
-  assert.equal(drop.attrs.border_t, undefined);
-  drop.handlers["on_mouse_up:left"](mouse(32), cx);
-  await Promise.all(f.tasks);
-  assert.equal(panel.drag, null);
-  assert.deepEqual(f.actions.map(([machine, request]) => [machine, request.action, request.sessionID, request.category]), [
-    [null, "move", "ses_bot", "priority"], [null, "move", "ses_work", "robot"],
-  ]);
-});
-
-test("the rail cycles all categories with the current label in the tooltip", () => {
-  const f = fixture(44), category = { id: "robot", name: "Роботы", notify: false };
-  f.shared["trin.categories.v1"] = { categories: [category] };
-  f.setSessions([]);
-  for (const label of ["Рабочие", "Фоновые", "Роботы", "Рабочие"]) {
-    const switcher = byID(f.panel.render(), "sessions-switch-mode");
-    assert.ok(switcher.attrs.tooltip[0].startsWith(`${label} 0`));
-    switcher.handlers.on_click({}, f.cx);
-  }
-});
-
-test("turning off notifications keeps the custom row and clears its badge and readiness highlight", () => {
-  const f = fixture(), category = { id: "robot", name: "Роботы", notify: true };
-  const snapshot = f.shared["trin.categories.v1"] = { categories: [category] };
-  f.setSessions([session("done", { outcome: "succeeded", metrics: { meta: { modelID: "fixture" } },
-    metadata: { herdr: { category: "robot", owner: "ses_done" } } })]);
-  f.panel.chooseCategory("robot", f.cx);
-  const renderRow = () => byID(f.panel.render(), rowID("done"));
-  assert.equal(renderRow().attrs.bg[0], "#3b82f630");
-  assert.ok(byID(renderRow(), `agent-${key("done")}-model`));
-  snapshot.categories = [{ ...category, notify: false }];
+  assert.deepEqual(f.commands.map(({ name, args }) => [name, args?.id]), [["tab.close", "tab"]]);
+  f.terminals.length = 0; f.panes.length = 0;
   f.panel.refresh(f.cx);
-  assert.equal(renderRow().attrs.bg, undefined);
-  assert.equal(byID(renderRow(), `agent-${key("done")}-model`), undefined);
-  assert.deepEqual(f.badges, ["1", null]);
+  assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, { action: "close", sessionID: "ses_busy" }]]));
+  assert.equal(f.panel.counts.work, 0);
+  assert.equal(f.panel.counts.background, 1);
+  // A stale server snapshot does not bring it back.
+  f.setSessions([session("busy", { running: true })]);
+  assert.equal(f.panel.counts.background, 1);
+  f.setSessions([session("busy", { outcome: "succeeded", time: { created: now, idle: now, viewed: now }, metadata: closedBy("busy") })]);
+  assert.equal(JSON.stringify(f.panel.counts), JSON.stringify({ work: 0, background: 0 }));
 });
 
-test("a settled session stays in its list; click selects its existing tab and pane", () => {
+test("opening a Background session asks the server to put it back in Work", () => {
+  const f = fixture();
+  f.setSessions([session("away", { running: true, metadata: closedBy("away") })]);
+  f.panel.chooseList("background", f.cx);
+  f.click(byID(f.panel.render(), rowID("away")));
+  assert.equal(f.commands.at(-1).name, "tab.new");
+  assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, { action: "open", sessionID: "ses_away" }]]));
+});
+
+test("click on an open session selects its existing tab and pane", () => {
   const f = fixture();
   f.attach("attached");
   f.setSessions([session("attached")]);
@@ -255,14 +214,4 @@ test("Quotas still shows the existing provider marks", () => {
     assert.equal(mark?.attrs.asset[0], path, provider);
     assert.equal(mark.attrs.text_color[0], "muted");
   }
-});
-
-test("work hides a closed, seen session; the menu closes a tab or acknowledges a result", () => {
-  const f = fixture();
-  f.setSessions([session("old", { outcome: "succeeded", time: { created: now, idle: now, viewed: now } })]);
-  assert.equal(byID(f.panel.render(), rowID("old")), undefined);
-  f.attach("old");
-  f.setSessions([session("old", { outcome: "succeeded", time: { created: now, idle: now, viewed: now } })]);
-  byID(f.panel.render(), rowID("old")).handlers["on_mouse_down:right"](mouse(10), f.cx);
-  assert.equal(f.commands.at(-1).args.props.sessionMenu.tab, "tab");
 });

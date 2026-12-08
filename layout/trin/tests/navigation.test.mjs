@@ -69,7 +69,7 @@ test("tabs render and act on the focused unregistered Space instead of the selec
   find(view, "tab-new").handlers.on_click();
   find(view, "tab-terminal").handlers.on_click();
   f.panel.navigate("tab-next");
-  f.panel.closeOrHide();
+  f.panel.closeTab();
   assert.deepEqual(f.commands.map(c => [c.command, c.args?.id]), [
     ["trin-projects.new-tab", undefined], ["trin-projects.new-terminal", undefined],
     ["tab.select", "b"], ["tab.close", "a"],
@@ -105,43 +105,13 @@ test("closing a tab during a drag cancels rather than moving its replacement", (
   assert.equal(f.commands.length, 0);
 });
 
-test("the cross hides live or blocked tabs, closes idle ones, and never closes a stale target", () => {
+test("the cross closes any tab, working or not, and never closes a stale target", () => {
   const list = [{ id: "space", active: true, tabs: [{ ...tab("a"), status: "working" }, tab("b")] }];
   const f = fixture("trin-tabs", list);
   find(f.panel.render(), "close-a").handlers.on_click({}, cx);
   find(f.panel.render(), "close-b").handlers.on_click({}, cx);
-  list[0].tabs[0].status = "blocked";
-  f.panel.closeOrHide();
-  f.panel.closeOrHide("missing");
-  assert.deepEqual(f.commands.map(x => [x.command, x.args.id]), [
-    ["tab.settle", "a"], ["tab.close", "b"], ["tab.settle", "a"],
-  ]);
-});
-
-test("hidden tabs do not appear in the strip or drag order, and the last hidden tab does not remain on screen", () => {
-  const list = [{ id: "space", active: true, tabs: [{ ...tab("a"), settled: true }, tab("b"), tab("c")] }];
-  const f = fixture("trin-tabs", list);
-  f.setLayout({ id: "session-body", active: "work-body" });
-  let root = f.panel.render();
-  assert.equal(find(root, "tab-a"), null);
-  find(root, "tab-b").handlers["on_mouse_down:left"]({ click_count: 1, position: { x: 20 }, bounds: { width: 110 } }, cx);
-  f.panel.moveDrag({ position: { x: 170 } }, cx);
-  f.panel.finishDrag(cx);
-  assert.equal(f.commands.at(-1).args.index, 3);
-  list[0].tabs.forEach(t => { t.settled = true; });
-  root = f.panel.render();
-  assert.ok(!find(root, "tab-b") && !find(root, "panel-files"));
-  assert.equal(f.commands.at(-1).args.child, "hidden-tabs-empty");
-  f.setLayout({ id: "session-body", active: "hidden-tabs-empty" });
-  list[0].tabs[0].settled = false;
-  f.panel.render();
-  assert.equal(f.commands.at(-1).args.child, "hidden-tabs-empty", "completion does not auto-view the result");
-  f.setLayout({ id: "session-body", active: "work-body" });
-  f.panel.render();
-  assert.equal(f.panel.coveredTab, null);
-  f.setLayout({ id: "session-body", active: "hidden-tabs-empty" });
-  f.panel.render();
-  assert.equal(f.commands.at(-1).args.child, "work-body");
+  f.panel.closeTab("missing");
+  assert.deepEqual(f.commands.map(x => [x.command, x.args.id]), [["tab.close", "a"], ["tab.close", "b"]]);
 });
 
 test("click selects, double-click renames; leaving the strip cancels without reordering", () => {
@@ -302,14 +272,13 @@ test("Files/Changes preference survives visiting a project with no native Space"
   assert.equal(f.commands.at(-1).command, "layout.show");
 });
 
-test("closing an OpenCode tab always closes it, even while working, and closes its session", () => {
+test("closing an OpenCode tab hands it to Sessions, which closes the session and its tabs", () => {
   const list = [{ id: "space", active: true, tabs: [{ ...tab("a"), status: "working" }] }];
   const f = fixture("trin-tabs", list);
   f.setTerminals([{ address: "box/t1", machine: "box", state: "live", foreground: { name: "opencode" },
     labels: { "opencode.session": "ses_one" } }], [{ tab: "a", terminal: "box/t1" }]);
-  f.panel.closeOrHide("a");
+  f.panel.closeTab("a");
   assert.deepEqual(f.commands.map(x => [x.command, x.args?.id]), [
-    ["tab.close", "a"],
     [`trin-agents.close-session--${encodeURIComponent(JSON.stringify({ machine: "box", sessionID: "ses_one" }))}`, undefined],
   ]);
 });

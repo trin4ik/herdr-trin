@@ -31,8 +31,7 @@ export class SessionFeed {
     this.paths = new Map();
   }
 
-  sync(machines, bindings, cx, projects = [], notifyCategories = ["work"]) {
-    this.notifyCategories = notifyCategories;
+  sync(machines, bindings, cx, projects = []) {
     this.folders = new Map();
     for (const { machine = null, folder } of projects) {
       if (typeof folder !== "string") continue;
@@ -66,7 +65,7 @@ export class SessionFeed {
       while (this.ready.has(machine)) {
         try {
           const packet = await bridgeRequest(machine, { state, attached: this.attachments.get(machine) ?? [],
-            folders: this.folders.get(machine) ?? [], notifyCategories: this.notifyCategories });
+            folders: this.folders.get(machine) ?? [] });
           if (!this.ready.has(machine)) return;
           failures = 0;
           state = packet.state;

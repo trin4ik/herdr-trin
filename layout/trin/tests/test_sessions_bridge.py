@@ -1,4 +1,4 @@
-"""Offline fixtures for the OpenCode read model, event lease and category PATCH."""
+"""Offline fixtures for the OpenCode read model, event lease and close/open PATCH."""
 from contextlib import contextmanager
 import importlib.util
 import json
@@ -98,58 +98,48 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(running, {"ses_running"})
         self.assertEqual(sum(path == "/api/session" for _, path, _ in api.calls), 2)
 
-    def test_patch_replaces_full_metadata_and_preserves_other_keys(self):
-        s = session("ses_a", metadata={"extension": {"keep": True},
-                    "herdr": {"owner": "ses_a", "category": "work", "extra": 7}})
+    def test_close_replaces_full_metadata_keeps_other_keys_and_sees_a_finished_result(self):
         path = "/api/session/ses_a"
-        api = API({path: {"data": s}})
-        bridge.move_session(api, "ses_a", "custom-id_1.prod")
-        self.assertEqual(api.calls, [
-            ("GET", path, {}), ("PATCH", path, {"metadata": {"extension": {"keep": True},
-             "herdr": {"owner": "ses_a", "category": "custom-id_1.prod", "extra": 7}}}),
+        api = API({path: {"data": session("ses_a", time={"idle": 50, "viewed": 10},
+                                         metadata={"other": 1, "herdr": {"owner": "ses_parent", "category": "x"}})},
+                   "/api/session/active": {"data": {}}})
+        bridge.close_session(api, "ses_a", 99)
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [
+            ("PATCH", path, {"metadata": {"other": 1, "herdr": {"owner": "ses_a", "closed": 99}}}),
+            ("POST", path + "/view", {"idle": 50}),
         ])
-        self.assertEqual(s["metadata"]["herdr"]["category"], "work")
-        for invalid in (None, "", "Uppercase", "a" * 65, "x/y", "x\n"):
-            with self.assertRaises(bridge.Unavailable):
-                bridge.move_session(api, "ses_a", invalid)
-        self.assertEqual(len(api.calls), 2)
 
-    def test_follow_collects_metrics_only_for_the_current_notify_list(self):
-        def tagged(sid, category):
-            return session(sid, metadata={"herdr": {"owner": sid, "category": category}})
+    def test_closing_a_running_session_leaves_its_later_result_unread(self):
+        path = "/api/session/ses_a"
+        api = API({path: {"data": session("ses_a", time={"idle": 50, "viewed": 10})},
+                   "/api/session/active": {"data": {"ses_a": {"type": "running"}}}})
+        bridge.close_session(api, "ses_a", 99)
+        self.assertEqual([c[0] for c in api.calls if c[0] != "GET"], ["PATCH"])
 
-        rows = [tagged("ses_work", "work"), tagged("ses_custom", "custom"), tagged("ses_quiet", "quiet")]
+    def test_subagents_cannot_be_closed_and_open_clears_only_its_own_mark(self):
+        api = API({"/api/session/ses_child": {"data": session("ses_child", parentID="ses_a")}})
+        with self.assertRaises(bridge.Unavailable):
+            bridge.close_session(api, "ses_child", 99)
+        path = "/api/session/ses_a"
+        api = API({path: {"data": session("ses_a", metadata={"k": 2, "herdr": {"owner": "ses_a", "closed": 5}})}})
+        bridge.open_session(api, "ses_a")
+        self.assertEqual(api.calls[-1], ("PATCH", path, {"metadata": {"k": 2, "herdr": {"owner": "ses_a"}}}))
+        api = API({path: {"data": session("ses_a")}})
+        bridge.open_session(api, "ses_a")
+        self.assertEqual([c[0] for c in api.calls], ["GET"])
+
+    def test_metrics_only_for_sessions_that_can_be_in_work(self):
+        closed = {"herdr": {"owner": "ses_closed", "closed": 1}}
+        rows = [session("ses_work"), session("ses_closed", metadata=closed),
+                session("ses_reopened", metadata={"herdr": {"owner": "ses_reopened", "closed": 1}}),
+                session("ses_child", parentID="ses_work"), session("ses_stand", time={"updated": NOW, "archived": NOW})]
         api = API({"/api/session": {"data": rows}, "/api/session/active": {"data": {}}, "/api/debug/location": [],
-                   "/api/session/ses_custom/message": {"data": []}, "/api/session/ses_quiet/message": {"data": []}})
-
-        @contextmanager
-        def subscribe(_):
-            yield None, None
-
-        with (patch.object(bridge, "subscribe", subscribe),
-              patch.object(bridge.time, "time", return_value=NOW / 1000),
-              patch.object(bridge, "wait_events", side_effect=AssertionError("changed notify list should read immediately"))):
-            first = bridge.follow(api, {"notifyCategories": ["custom"]}, time.monotonic())
-            self.assertEqual([r["id"] for r in first["sessions"] if "metrics" in r], ["ses_custom"])
-            self.assertEqual({path for _, path, _ in api.calls if path.endswith("/message")}, {"/api/session/ses_custom/message"})
-            api.calls.clear()
-            second = bridge.follow(api, {"state": first["state"], "notifyCategories": ["quiet"]}, time.monotonic())
-            self.assertEqual([r["id"] for r in second["sessions"] if "metrics" in r], ["ses_quiet"])
-            self.assertEqual(set(second["state"]["metrics"]), {"ses_quiet"})
-            self.assertEqual({path for _, path, _ in api.calls if path.endswith("/message")}, {"/api/session/ses_quiet/message"})
-
-    def test_quiet_only_snapshots_do_not_read_history_models_or_shells(self):
-        quiet = session("ses_quiet", metadata={"herdr": {"owner": "ses_quiet", "category": "background"}, "secret": "not output"})
-        inherited = session("ses_child", parentID="ses_quiet", metadata=quiet["metadata"])
-        tagged = session("ses_tagged", parentID="ses_quiet", metadata={"herdr": {"owner": "ses_tagged", "category": "work"}})
-        archived = session("ses_archive", time={"updated": NOW, "archived": NOW})
-        api = API({"/api/session": {"data": [quiet, inherited, tagged, archived]}, "/api/session/active": {"data": {}}})
-        rows, state = bridge.snapshot(api, set(), {}, set(), NOW)
-        self.assertEqual([row["id"] for row in rows], ["ses_quiet"])
-        self.assertNotIn("metrics", rows[0])
-        self.assertNotIn("secret", json.dumps(rows))
-        self.assertEqual(state, {"metrics": {}, "shells": None})
-        self.assertEqual([path for _, path, _ in api.calls], ["/api/session/active", "/api/session"])
+                   "/api/session/ses_work/message": {"data": []}, "/api/session/ses_reopened/message": {"data": []}})
+        result, state = bridge.snapshot(api, {"ses_reopened"}, {}, set(), NOW)
+        self.assertEqual([r["id"] for r in result], ["ses_work", "ses_closed", "ses_reopened"])
+        self.assertEqual([r["id"] for r in result if "metrics" in r], ["ses_work", "ses_reopened"])
+        self.assertEqual(result[1]["metadata"], closed)
+        self.assertEqual(set(state["metrics"]), {"ses_work", "ses_reopened"})
 
     def test_work_metrics_reuse_cache_and_invalidate_only_the_affected_session(self):
         a, b = "ses_a", "ses_b"
@@ -199,50 +189,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.unpack_state(packed), state)
 
 
-class CloseTests(unittest.TestCase):
-    def test_closing_a_finished_tab_marks_it_viewed_but_not_a_running_or_seen_one(self):
-        api = API({
-            "/api/session/active": {"data": {"ses_run": {"type": "running"}}},
-            "/api/session/ses_done": {"data": session("ses_done", time={"idle": 50, "viewed": 10})},
-            "/api/session/ses_seen": {"data": session("ses_seen", time={"idle": 50, "viewed": 50})},
-        })
-        bridge.acknowledge_closed(api, {"ses_done", "ses_seen", "ses_run"})
-        self.assertEqual([c for c in api.calls if c[0] == "POST"],
-                         [("POST", "/api/session/ses_done/view", {"idle": 50})])
-
-    def test_follow_acknowledges_only_sessions_that_lost_their_tab(self):
-        api = API({"/api/session": {"data": [session("ses_a"), session("ses_b")]},
-                   "/api/session/active": {"data": {}}, "/api/debug/location": [],
-                   "/api/session/ses_a/message": {"data": []}, "/api/session/ses_b/message": {"data": []}})
-        seen = []
-
-        @contextmanager
-        def subscribe(_):
-            yield None, None
-
-        with (patch.object(bridge, "subscribe", subscribe),
-              patch.object(bridge.time, "time", return_value=NOW / 1000),
-              patch.object(bridge, "acknowledge_closed", lambda _api, sids: seen.append(sids))):
-            first = bridge.follow(api, {"attached": ["ses_a", "ses_b"]}, 0)
-            bridge.follow(api, {"state": first["state"], "attached": ["ses_b"]}, 0)
-        self.assertEqual(seen, [{"ses_a"}])
-
-
-class ExplicitCloseTests(unittest.TestCase):
-    def test_close_marks_the_session_closed_and_its_result_seen(self):
-        path = "/api/session/ses_a"
-        api = API({path: {"data": session("ses_a", time={"idle": 50, "viewed": 10},
-                                         metadata={"other": 1, "herdr": {"owner": "ses_parent", "category": "x"}})}})
-        bridge.close_session(api, "ses_a", 99)
-        self.assertEqual(api.calls[1:], [
-            ("PATCH", path, {"metadata": {"other": 1, "herdr": {"owner": "ses_a", "category": "work", "closed": 99}}}),
-            ("POST", path + "/view", {"idle": 50}),
-        ])
-        child = "/api/session/ses_child"
-        api = API({child: {"data": session("ses_child", parentID="ses_a")}})
-        with self.assertRaises(bridge.Unavailable):
-            bridge.close_session(api, "ses_child", 99)
-
+class DelegatedTests(unittest.TestCase):
     def test_a_running_subagent_makes_its_root_session_busy(self):
         sessions = {
             "ses_root": session("ses_root"),
