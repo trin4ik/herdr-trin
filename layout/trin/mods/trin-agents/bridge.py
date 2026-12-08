@@ -223,6 +223,45 @@ def move_session(api, sid, target):
     api.request(path, payload={"metadata": metadata})
 
 
+def close_session(api, sid, now):
+    # Closing hides the row until the session starts new work (time.busy).
+    # A finished result also counts as seen, as if the TUI had shown it.
+    path = session_path(sid)
+    session = api.get(path)["data"]
+    current = category(session)
+    if current is None:
+        raise Unavailable()
+    metadata = dict(session.get("metadata") or {})
+    old = metadata.get("herdr")
+    owned = old if isinstance(old, dict) and old.get("owner") == sid else {}
+    metadata["herdr"] = {**owned, "owner": sid, "category": current, "closed": now}
+    api.request(path, payload={"metadata": metadata})
+    time_ = session.get("time") or {}
+    idle = time_.get("idle")
+    if isinstance(idle, (int, float)) and idle > (time_.get("viewed") or 0):
+        api.request(path + "/view", payload={"idle": idle}, method="POST")
+
+
+def delegated(api, sessions, active):
+    # A plain subagent has no row; its work shows on the nearest listed ancestor.
+    result = set()
+    for sid in active:
+        try:
+            session = find_session(api, sessions, sid)
+        except (OSError, Unavailable):
+            continue
+        seen = set()
+        while session and not category(session) and session.get("parentID") and len(seen) < 32:
+            seen.add(session["id"])
+            try:
+                session = find_session(api, sessions, session["parentID"])
+            except (OSError, Unavailable):
+                session = None
+        if session and session["id"] != sid and category(session):
+            result.add(session["id"])
+    return result
+
+
 def view_session(api, sid):
     # Closing a finished row without a terminal acknowledges its result, the
     # same way opening it in a TUI would; the session itself is untouched.
@@ -502,17 +541,21 @@ def snapshot(api, attached, previous, events, now, notify_categories=frozenset({
     activity = counts(api, work, sessions, active, shells)
     api.deadline = end
     cache = update_metrics(api, work, active, previous.get("metrics", {}), events, now)
+    busy = active | delegated(api, sessions, active)
     rows = []
     for sid, session in sessions.items():
         if not session or (sid not in visible and sid not in attached):
             continue
         row = {key: session[key] for key in ("id", "parentID", "outcome") if key in session}
-        row.update(title=short(session.get("title")), running=sid in active,
-                   time={k: v for k, v in session["time"].items() if k in ("created", "updated", "idle", "viewed", "archived")},
+        row.update(title=short(session.get("title")), running=sid in busy,
+                   time={k: v for k, v in session["time"].items() if k in ("created", "updated", "busy", "idle", "viewed", "archived")},
                    location={"directory": session["location"].get("directory")})
         tag = category(session)
         if tag:
             row["metadata"] = {"herdr": {"category": tag, "owner": sid}}
+            closed = ((session.get("metadata") or {}).get("herdr") or {}).get("closed")
+            if isinstance(closed, (int, float)) and not isinstance(closed, bool):
+                row["metadata"]["herdr"]["closed"] = closed
         if sid in work:
             saved = cache[sid]
             duration = saved.get("duration", {})
@@ -598,6 +641,9 @@ def main():
         api = API(started + 19)
         if request.get("action") == "move":
             move_session(api, request["sessionID"], request["category"])
+            result = {"ok": True}
+        elif request.get("action") == "close":
+            close_session(api, request["sessionID"], int(time.time() * 1000))
             result = {"ok": True}
         elif request.get("action") == "view":
             view_session(api, request["sessionID"])

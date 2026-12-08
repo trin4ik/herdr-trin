@@ -63,7 +63,31 @@ export default class Tabs extends View {
     const tab = id ? (state ? space?.tabs : list.flatMap(s => s.tabs))?.find(t => t.id === id)
       : space?.tabs.find(t => t.active);
     if (!tab || tab.settled) return;
+    // An OpenCode tab is only a window: its server keeps the session's work
+    // going, so closing it always closes it and the session's row with it.
+    const sessions = this.openSessions(tab.id);
+    if (sessions) {
+      run("tab.close", { id: tab.id });
+      for (const target of sessions) run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify(target))}`);
+      return;
+    }
     run(tab.status === "working" || tab.status === "blocked" ? "tab.settle" : "tab.close", { id: tab.id });
+  }
+
+  openSessions(tab) {
+    const addresses = new Set(panes().filter(p => p.tab === tab && p.terminal).map(p => p.terminal));
+    let opencode = false;
+    const result = [];
+    for (const terminal of terminals()) {
+      if (!addresses.has(terminal.address) || terminal.state !== "live") continue;
+      const programs = [terminal.foreground?.name, terminal.foreground?.argv?.[0], terminal.report?.app, terminal.status?.app];
+      if (!programs.some(name => name?.split(/[\\/]/).at(-1) === "opencode")) continue;
+      opencode = true;
+      const sessionID = terminal.labels?.["opencode.session"];
+      const machine = terminal.machine ?? (terminal.address.includes("/") ? terminal.address.split("/")[0] : null);
+      if (/^ses[A-Za-z0-9_-]+$/.test(sessionID ?? "")) result.push({ machine, sessionID });
+    }
+    return opencode ? result : null;
   }
 
   cancelDrag(cx) {

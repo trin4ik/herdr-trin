@@ -71,6 +71,11 @@ export default class Agents extends View {
         if (command === "show-working") this.chooseCategory("work", cx);
         if (command === "show-background") this.chooseCategory("background", cx);
         if (command.startsWith("show-category--")) this.chooseCategory(command.slice("show-category--".length), cx);
+        if (command.startsWith("close-session--")) {
+          let target;
+          try { target = JSON.parse(decodeURIComponent(command.slice("close-session--".length))); } catch { continue; }
+          this.dismiss(target, cx);
+        }
       }
     });
   }
@@ -212,17 +217,30 @@ export default class Agents extends View {
     run("tab.new", { space: space.id, folder, argv: ["opencode", "--session", sessionID] });
   }
 
-  closeSession(cx) {
-    const { id, machine, sessionID, tab } = this.menu;
-    if (tab) {
-      // Same rule as the tab strip: a running tab is put away, not killed.
-      const current = spaces().flatMap(s => s.tabs).find(t => t.id === tab);
-      if (current) run(current.status === "working" || current.status === "blocked" ? "tab.settle" : "tab.close", { id: tab });
-      closeOverlay(props().overlay);
-      return;
+  closeSession(_cx) {
+    // The menu is its own view; the Sessions panel owns the feed and does the work.
+    const { machine, sessionID, tab } = this.menu;
+    closeOverlay(props().overlay);
+    run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify({ machine, sessionID, tab }))}`);
+  }
+
+  // Closing a session closes its tab (the OpenCode server keeps any work
+  // running) and hides the row until the session starts new work.
+  dismiss({ machine = null, sessionID, tab }, cx) {
+    if (typeof sessionID !== "string" || !this.feed) return;
+    if (tab) run("tab.close", { id: tab });
+    const session = this.feed.snapshots.get(machine)?.find(item => item.id === sessionID);
+    if (session?.metadata?.herdr?.owner === sessionID) {
+      session.metadata.herdr.closed = Date.now();
+      this.refresh(cx, true);
     }
-    // No terminal: acknowledge the finished result so the row leaves the list.
-    this.runSessionAction(cx, id, () => bridgeRequest(machine, { action: "view", sessionID }), "Не удалось закрыть сессию.", true);
+    cx.spawn(async () => {
+      try {
+        await bridgeRequest(machine, { action: "close", sessionID });
+      } catch {
+        sessionError("Не удалось закрыть сессию.");
+      }
+    });
   }
 
   moveCategory(row, target, cx, fromMenu = false) {

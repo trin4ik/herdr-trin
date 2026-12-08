@@ -301,3 +301,15 @@ test("Files/Changes preference survives visiting a project with no native Space"
   assert.equal(f.panel.panels["project-a"], "files");
   assert.equal(f.commands.at(-1).command, "layout.show");
 });
+
+test("closing an OpenCode tab always closes it, even while working, and closes its session", () => {
+  const list = [{ id: "space", active: true, tabs: [{ ...tab("a"), status: "working" }] }];
+  const f = fixture("trin-tabs", list);
+  f.setTerminals([{ address: "box/t1", machine: "box", state: "live", foreground: { name: "opencode" },
+    labels: { "opencode.session": "ses_one" } }], [{ tab: "a", terminal: "box/t1" }]);
+  f.panel.closeOrHide("a");
+  assert.deepEqual(f.commands.map(x => [x.command, x.args?.id]), [
+    ["tab.close", "a"],
+    [`trin-agents.close-session--${encodeURIComponent(JSON.stringify({ machine: "box", sessionID: "ses_one" }))}`, undefined],
+  ]);
+});

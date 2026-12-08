@@ -50,7 +50,11 @@ export function buildSessions(snapshots, bindings, projects, now, paths = new Ma
     const unseen = time.idle > (time.viewed ?? 0) && !terminal?.focused;
     // The built-in work inbox keeps unread results. The other categories
     // keep recent sessions regardless of their notification setting.
-    const shown = terminal || session.running || (category === "work" ? unseen && Boolean(session.outcome) : recent);
+    // Closing (tab or row menu) hides it until the session starts new work.
+    const closed = session.metadata?.herdr?.owner === session.id ? session.metadata.herdr.closed : null;
+    const dismissed = Number.isFinite(closed) && !(time.busy > closed);
+    const shown = terminal || (!dismissed && (session.running
+      || (category === "work" ? unseen && Boolean(session.outcome) : recent)));
     if (!shown) continue;
     const folder = session.location?.directory;
     const status = session.running ? (notify && terminal?.blocked ? "blocked" : "working")

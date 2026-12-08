@@ -226,3 +226,33 @@ class CloseTests(unittest.TestCase):
             first = bridge.follow(api, {"attached": ["ses_a", "ses_b"]}, 0)
             bridge.follow(api, {"state": first["state"], "attached": ["ses_b"]}, 0)
         self.assertEqual(seen, [{"ses_a"}])
+
+
+class ExplicitCloseTests(unittest.TestCase):
+    def test_close_marks_the_session_closed_and_its_result_seen(self):
+        path = "/api/session/ses_a"
+        api = API({path: {"data": session("ses_a", time={"idle": 50, "viewed": 10},
+                                         metadata={"other": 1, "herdr": {"owner": "ses_parent", "category": "x"}})}})
+        bridge.close_session(api, "ses_a", 99)
+        self.assertEqual(api.calls[1:], [
+            ("PATCH", path, {"metadata": {"other": 1, "herdr": {"owner": "ses_a", "category": "work", "closed": 99}}}),
+            ("POST", path + "/view", {"idle": 50}),
+        ])
+        child = "/api/session/ses_child"
+        api = API({child: {"data": session("ses_child", parentID="ses_a")}})
+        with self.assertRaises(bridge.Unavailable):
+            bridge.close_session(api, "ses_child", 99)
+
+    def test_a_running_plain_subagent_makes_its_nearest_listed_ancestor_busy(self):
+        sessions = {
+            "ses_root": session("ses_root"),
+            "ses_mid": session("ses_mid", parentID="ses_root"),
+            "ses_leaf": session("ses_leaf", parentID="ses_mid"),
+            "ses_own": session("ses_own", parentID="ses_root",
+                               metadata={"herdr": {"owner": "ses_own", "category": "work"}}),
+            "ses_owns_child": session("ses_owns_child", parentID="ses_own"),
+        }
+        api = API({})
+        self.assertEqual(bridge.delegated(api, sessions, {"ses_leaf"}), {"ses_root"})
+        self.assertEqual(bridge.delegated(api, sessions, {"ses_owns_child"}), {"ses_own"})
+        self.assertEqual(bridge.delegated(api, sessions, {"ses_own"}), set())

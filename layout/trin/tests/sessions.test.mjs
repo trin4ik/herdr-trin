@@ -122,3 +122,13 @@ test("project match resolves symlinked spellings reported by the machine", () =>
   assert.equal(projectFor(projects, "srv", "/data/user/projects/app/.worktrees/x", paths)?.folder, "/home/user/projects/app");
   assert.equal(projectFor(projects, "srv", "/data/user/projects/other", paths), null);
 });
+
+test("a closed session stays hidden until it starts new work, unless a tab shows it", () => {
+  const closed = (busy, extra = {}) => info("ses_closed", { outcome: "succeeded", running: true,
+    time: { created: now, updated: now, idle: now, busy }, metadata: { herdr: { owner: "ses_closed", category: "work", closed: now } }, ...extra });
+  const empty = { all: [], preferred: new Map() };
+  assert.deepEqual(buildSessions(new Map([[null, [closed(now - 1)]]]), empty, [], now).rows, []);
+  assert.equal(buildSessions(new Map([[null, [closed(now + 1)]]]), empty, [], now).rows.length, 1);
+  const bindings = bindTerminals([terminal("t1", "ses_closed")], [], [], null);
+  assert.equal(buildSessions(new Map([[null, [closed(now - 1)]]]), bindings, [], now).rows.length, 1);
+});
