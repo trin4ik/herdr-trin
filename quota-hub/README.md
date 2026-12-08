@@ -12,7 +12,7 @@ Headless Go-сборщик → private last-good/history/cooldown → норма
 | Ollama | Active key `ollama-cloud` из OpenCode `/api/credential` | Нужен доступ к owning service |
 | Kimi | Active key явно выбранной `kimi-code-plan-cn` или `kimi-code-plan-global` | Не угадывать регион по имени аккаунта |
 | OpenCode Go | Credential `opencode` из OpenCode `/api/credential` → Go usage opencode.ai | Только платный allowance; сессия не обновляется |
-| Google | Active OAuth `google` (`methodID: antigravity`) из OpenCode `/api/credential` → `retrieveUserQuotaSummary` + профиль `loadCodeAssist` | Access token живёт ~1ч и обновляется самим OpenCode при запросах; без refresh в сборщике при простое даёт `auth_required` и держит last-good |
+| Google | Локальный Antigravity CLI через обёртку `agy-us`: `usage --json` | Нужен действующий вход в CLI на машине quota-hub; account email и plan не публикуются |
 
 Не PIN/device-code login: сервис использует уже существующий вход и не выполняет
 auth switch/refresh. Нет отдельной поддержки произвольного API-key env для
@@ -113,6 +113,30 @@ access token скрывает профиль до обновления сами�
 нового провайдера считаются с этого момента. Модели-псевдонимы `claude-agent`
 (`opus`, `sonnet`, `haiku`, `fable`) оцениваются по самой новой модели семейства
 у `anthropic` в models.dev; это оценка, а не точный ID модели вызова.
+
+## Google Antigravity CLI
+
+Добавьте в `subscriptions` запись из `configs/example.json`, задайте `enabled: true`
+и абсолютный путь к своей обёртке `agy-us` в `command`. Quota-hub запускает её
+напрямую, добавляя аргументы `usage --json`. На Linux эта обёртка запускает CLI
+в user scope `app-ocegress`, проверяет egress guard и задаёт HTTP(S)-прокси.
+Для неё нужны доступный пользовательский менеджер systemd, его runtime dir
+(`XDG_RUNTIME_DIR`) и пользовательская шина D-Bus; обычный user unit наследует
+это окружение. Источник рассчитан на запуск на хосте с Antigravity CLI и его
+входом, штатный Compose их не предоставляет.
+
+CLI сам обслуживает свой OAuth-токен. Quota-hub не читает токены CLI, не делает
+OAuth-запросов для этого источника и не требует OpenCode credential API. Интервал
+по умолчанию — 5 минут, таймаут — 60 секунд, предел stdout — 256 KiB. Ошибка
+сохраняет last-good и включает обычный backoff; stderr команды не публикуется
+и не сохраняется. Окна Gemini и Claude/GPT сохраняют прежние ID.
+
+Для Google явно задавайте `source`. Старый `opencode_antigravity` оставлен для
+совместимости, но зависит от больше не доступной в OpenCode интеграции `google`.
+При переходе замените старую запись Google новой с другим `id` (например,
+`google-antigravity-cli`) и уберите из неё `integration_id`/`credential_id`.
+Хранилище не позволяет менять source под уже сохранённым ID. Старые снимки
+и история остаются на диске; у новой подписки своя история.
 
 ## OpenCode Go
 

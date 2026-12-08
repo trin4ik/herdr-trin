@@ -109,6 +109,15 @@ func New(spec Spec, opts Options) (Collector, error) {
 			return nil, err
 		}
 		return &openCodeConsoleCollector{base: b, oc: oc, goUsage: goUsage}, nil
+	case spec.Provider == ProviderGoogle && spec.Source == SourceAntigravityCLI:
+		if len(spec.Command) == 0 || !filepath.IsAbs(spec.Command[0]) || filepath.Base(spec.Command[0]) != "agy-us" {
+			return nil, fail(CodeConfigInvalid)
+		}
+		if spec.Timeout <= 0 {
+			b.timeout = maxTO
+		}
+		args := append([]string(nil), spec.Command[1:]...)
+		return &antigravityCLICollector{base: b, path: spec.Command[0], args: append(args, "usage", "--json")}, nil
 	case spec.Provider == ProviderGoogle && spec.Source == SourceOpenCodeAntigravity:
 		oc, err := newOpenCodeKey(spec, opts)
 		if err != nil {

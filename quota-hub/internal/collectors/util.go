@@ -50,6 +50,7 @@ const (
 	SourceOpenCodeObserved    = "opencode_observed"
 	SourceOpenCodeConsole     = "opencode_console"
 	SourceOpenCodeAntigravity = "opencode_antigravity"
+	SourceAntigravityCLI      = "antigravity_cli"
 	SourceClaudeProxy         = "claude_proxy"
 
 	EndpointCodex    = "https://chatgpt.com/backend-api/wham/usage"

@@ -53,6 +53,7 @@ type Subscription struct {
 	Provider        string          `json:"provider"`
 	Enabled         bool            `json:"enabled"`
 	Source          string          `json:"source,omitempty"`
+	Command         []string        `json:"command,omitempty"`
 	Interval        string          `json:"interval,omitempty"`
 	StaleAfter      string          `json:"stale_after,omitempty"`
 	Timeout         string          `json:"timeout,omitempty"`
@@ -219,7 +220,10 @@ func (c Config) spec(entry Subscription) (collectors.Spec, error) {
 		ClaudeProxyURL: entry.RemoteURL, ClaudeProxyTokenEnv: entry.TokenEnv,
 		OpenCodeURL: strings.TrimRight(c.OpenCode.URL, "/"), OpenCodeBearerEnv: c.OpenCode.TokenEnv,
 		OpenCodeServiceFile: c.OpenCode.ServiceFile}
-	interval, stale := 5*time.Minute, 30*time.Minute
+	interval, stale, timeout := 5*time.Minute, 30*time.Minute, 15*time.Second
+	if entry.Command != nil && !(entry.Provider == "google" && entry.Source == collectors.SourceAntigravityCLI) {
+		return s, errors.New("command is only valid for google antigravity_cli")
+	}
 	if (entry.Provider != "claude" || entry.Source == collectors.SourceClaudeProxy) && (entry.ClaudeProfile != nil || entry.OpenCodeProvider != "" || entry.OpenCodeProviders != nil) {
 		return s, errors.New("claude_profile and opencode_provider(s) are only valid for observed claude subscriptions")
 	}
@@ -379,21 +383,40 @@ func (c Config) spec(entry Subscription) (collectors.Spec, error) {
 			return s, errors.New("opencode Go uses only remote usage; remove legacy observed_file/observe_interval/fallback")
 		}
 	case "google":
-		s.Source, s.Product = collectors.SourceOpenCodeAntigravity, "google_antigravity"
-		if s.OpenCodeServiceFile == "" {
-			if err := validateOpenCodeURL(s.OpenCodeURL); err != nil {
-				return s, err
-			}
-		}
+		s.Source, s.Product = entry.Source, "google_antigravity"
 		if s.CredentialFile != "" || s.ObservedFile != "" || entry.ObserveInterval != "" || entry.ClaudeFallback != nil ||
 			entry.RemoteURL != "" || entry.TokenEnv != "" || entry.DisplayName != "" {
-			return s, errors.New("google antigravity uses OpenCode credential API only")
+			return s, errors.New("google antigravity does not use file or proxy subscription fields")
 		}
-		if s.IntegrationID == "" {
-			s.IntegrationID = collectors.GoogleAntigravityIntegration
-		}
-		if s.IntegrationID != collectors.GoogleAntigravityIntegration {
-			return s, errors.New("google antigravity requires integration_id google")
+		switch s.Source {
+		case collectors.SourceAntigravityCLI:
+			if s.IntegrationID != "" || s.CredentialID != "" {
+				return s, errors.New("antigravity_cli does not use integration_id or credential_id")
+			}
+			if len(entry.Command) == 0 || !filepath.IsAbs(entry.Command[0]) || filepath.Base(entry.Command[0]) != "agy-us" {
+				return s, errors.New("antigravity_cli command must start with an absolute path to the agy-us wrapper")
+			}
+			for _, arg := range entry.Command {
+				if strings.ContainsRune(arg, 0) {
+					return s, errors.New("antigravity_cli command arguments must not contain NUL")
+				}
+			}
+			s.Command = append([]string(nil), entry.Command...)
+			timeout = time.Minute
+		case collectors.SourceOpenCodeAntigravity:
+			if s.OpenCodeServiceFile == "" {
+				if err := validateOpenCodeURL(s.OpenCodeURL); err != nil {
+					return s, err
+				}
+			}
+			if s.IntegrationID == "" {
+				s.IntegrationID = collectors.GoogleAntigravityIntegration
+			}
+			if s.IntegrationID != collectors.GoogleAntigravityIntegration {
+				return s, errors.New("opencode_antigravity requires integration_id google")
+			}
+		default:
+			return s, errors.New("google requires source antigravity_cli or opencode_antigravity")
 		}
 	default:
 		return s, errors.New("unsupported enabled provider")
@@ -410,7 +433,7 @@ func (c Config) spec(entry Subscription) (collectors.Spec, error) {
 	if err != nil {
 		return s, errors.New("stale_after must be between 1m and 168h")
 	}
-	s.Timeout, err = duration(entry.Timeout, 15*time.Second, time.Second, time.Minute)
+	s.Timeout, err = duration(entry.Timeout, timeout, time.Second, time.Minute)
 	if err != nil {
 		return s, errors.New("timeout must be between 1s and 1m")
 	}

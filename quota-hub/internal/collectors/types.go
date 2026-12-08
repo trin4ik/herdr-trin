@@ -48,6 +48,7 @@ type Spec struct {
 	CredentialFile    string
 	IntegrationID     string
 	CredentialID      string
+	Command           []string
 	OpenCodeURL       string
 	OpenCodeBearerEnv string
 	// OpenCodeServiceFile is an absolute path to the OpenCode local-service
@@ -121,6 +122,8 @@ func (s Spec) UsageProvider() *string {
 		provider = "opencode"
 	case s.Provider == ProviderGoogle && s.Source == SourceOpenCodeAntigravity:
 		provider = s.IntegrationID
+	case s.Provider == ProviderGoogle && s.Source == SourceAntigravityCLI:
+		provider = GoogleAntigravityIntegration
 	}
 	if provider == "" {
 		return nil

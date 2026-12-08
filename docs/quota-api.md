@@ -120,7 +120,13 @@ Remote только HTTPS без URL credentials/query. Транспорт не 
   метаданных, сверенных с активным credential после запроса usage. Для ключей
   и при недоступных или неподтверждённых метаданных адрес остаётся `null`.
   Сборщик не запрашивает баланс, бюджеты и free-счётчики.
-- Google Antigravity (`opencode_antigravity`): `POST /v1internal:retrieveUserQuotaSummary`
+- Google Antigravity (`antigravity_cli`): вывод локального CLI `usage --json`.
+  Поддерживаются `gemini_5h`, `gemini_weekly`, `3p_5h`, `3p_weekly` в этом порядке;
+  `quota.model` — `gemini` или `claude,gpt`, `scope` — `Gemini` или `Claude / GPT`.
+  CLI сообщает `1970-01-01T00:00:00Z` для ещё не начатого окна: API выдаёт
+  `reset_at: null` и 100% оставшейся квоты. Неизвестные бакеты пропускаются.
+  CLI-источник не публикует тариф и email.
+- Прежний Google-источник (`opencode_antigravity`): `POST /v1internal:retrieveUserQuotaSummary`
   возвращает все пулы и окна аккаунта (включая `gemini_5h`, `gemini_weekly`,
   `3p_5h`, `3p_weekly`, опциональный Argon и будущие бакеты). `gemini_5h` идёт
   первым, чтобы UI выбирал 5-часовой лимит Gemini основным в строке; `quota.model`

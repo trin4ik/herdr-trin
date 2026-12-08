@@ -14,8 +14,8 @@
       "interval": "5m"
     },
     {
-      "id": "google-primary", "provider": "google", "enabled": false,
-      "source": "opencode_antigravity", "integration_id": "google",
+      "id": "google-antigravity-cli", "provider": "google", "enabled": false,
+      "source": "antigravity_cli", "command": ["/absolute/path/to/bin/agy-us"],
       "interval": "5m", "stale_after": "30m"
     },
     {

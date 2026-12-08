@@ -464,7 +464,7 @@ func TestClaudeDefaultsToAnthropicAndClaudeAgent(t *testing.T) {
 
 func TestGoogleAntigravityConfig(t *testing.T) {
 	c := valid(t)
-	c.Subscriptions = []Subscription{{ID: "google-primary", Provider: "google", Enabled: true}}
+	c.Subscriptions = []Subscription{{ID: "google-primary", Provider: "google", Source: "opencode_antigravity", Enabled: true}}
 	specs, err := c.Specs()
 	if err != nil || len(specs) != 1 {
 		t.Fatalf("google spec: %+v %v", specs, err)
@@ -484,9 +484,49 @@ func TestGoogleAntigravityConfig(t *testing.T) {
 		"remote url":        {RemoteURL: "https://example.com/v1/subscription-limits"},
 	} {
 		bad.ID, bad.Provider, bad.Enabled = "google-primary", "google", true
+		if bad.Source == "" {
+			bad.Source = "opencode_antigravity"
+		}
 		c.Subscriptions = []Subscription{bad}
 		if _, err := c.Specs(); err == nil {
 			t.Fatalf("%s unexpectedly accepted", name)
 		}
+	}
+}
+
+func TestAntigravityCLIConfig(t *testing.T) {
+	c := valid(t)
+	c.OpenCode = OpenCode{}
+	entry := Subscription{ID: "google-cli", Provider: "google", Source: "antigravity_cli", Enabled: true, Command: []string{"/absolute/path/bin/agy-us", "arg with spaces"}}
+	c.Subscriptions = []Subscription{entry}
+	specs, err := c.Specs()
+	if err != nil || len(specs) != 1 {
+		t.Fatalf("CLI spec: %+v %v", specs, err)
+	}
+	s := specs[0]
+	if s.Source != "antigravity_cli" || s.Product != "google_antigravity" || s.Timeout != time.Minute ||
+		s.Interval != 5*time.Minute || s.OpenCodeProvider == nil || *s.OpenCodeProvider != "google" ||
+		len(s.Command) != 2 || s.Command[0] != entry.Command[0] || s.Command[1] != entry.Command[1] {
+		t.Fatalf("unexpected CLI defaults: %+v", s)
+	}
+	for name, edit := range map[string]func(*Subscription){
+		"implicit source":  func(s *Subscription) { s.Source = ""; s.Command = nil },
+		"missing command":  func(s *Subscription) { s.Command = nil },
+		"relative command": func(s *Subscription) { s.Command = []string{"agy-us"} },
+		"direct command":   func(s *Subscription) { s.Command = []string{"/absolute/path/bin/agy"} },
+		"NUL argument":     func(s *Subscription) { s.Command = []string{"/absolute/path/bin/agy-us", "\x00"} },
+		"legacy command":   func(s *Subscription) { s.Source = "opencode_antigravity" },
+		"credential ID":    func(s *Subscription) { s.CredentialID = "old" },
+		"integration ID":   func(s *Subscription) { s.IntegrationID = "google" },
+		"long timeout":     func(s *Subscription) { s.Timeout = "61s" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := entry
+			edit(&bad)
+			c.Subscriptions = []Subscription{bad}
+			if _, err := c.Specs(); err == nil {
+				t.Fatal("invalid CLI config unexpectedly accepted")
+			}
+		})
 	}
 }
