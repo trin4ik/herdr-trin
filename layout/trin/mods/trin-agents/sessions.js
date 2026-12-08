@@ -17,12 +17,14 @@ function directory(path) {
   return (windows ? path.replace(/\\/g, "/").toLowerCase() : path).replace(/\/+$/, "");
 }
 
-export function projectFor(projects, machine, folder) {
-  const path = directory(folder);
+// `paths` maps a spelling to its real path on that machine (bridge `paths`).
+export function projectFor(projects, machine, folder, paths = {}) {
+  const real = value => (typeof value === "string" && paths[value]) || value;
+  const path = directory(real(folder));
   let best = null, length = -1;
   if (path == null) return null;
   for (const project of projects) {
-    const prefix = directory(project.folder);
+    const prefix = directory(real(project.folder));
     if ((project.machine ?? null) !== machine || !project.folder || prefix == null || prefix.length <= length) continue;
     if (path === prefix || path.startsWith(prefix + "/")) {
       best = project;
@@ -32,7 +34,7 @@ export function projectFor(projects, machine, folder) {
   return best;
 }
 
-export function buildSessions(snapshots, bindings, projects, now) {
+export function buildSessions(snapshots, bindings, projects, now, paths = new Map()) {
   const rows = new Map(), titles = new Map();
   for (const [machine, sessions] of snapshots) for (const session of sessions) {
     const id = sessionAddress(machine, session.id);
@@ -41,14 +43,17 @@ export function buildSessions(snapshots, bindings, projects, now) {
     const terminal = bindings.preferred.get(id), category = sessionCategory(session);
     const time = session.time ?? {};
     const recent = [time.idle, time.created, time.updated].some(stamp => Number.isFinite(stamp) && stamp >= now - DAY);
-    if (!category || (!terminal && !session.running && !recent)) continue;
-    const folder = session.location?.directory;
     const unseen = time.idle > (time.viewed ?? 0) && !terminal?.focused;
+    // Work lists what is open, running or has an unread result; closing the
+    // tab of a seen session removes it. Quiet categories keep a day of history.
+    const shown = terminal || session.running || (category === "work" ? unseen && Boolean(session.outcome) : recent);
+    if (!category || !shown) continue;
+    const folder = session.location?.directory;
     const status = session.running ? (category === "work" && terminal?.blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
     rows.set(id, { id, sessionID: session.id, machine, folder, category, terminal, title, status,
       attention: category === "work" && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
-      project: projectFor(projects, machine, folder), metrics: category === "work" ? session.metrics : null });
+      project: projectFor(projects, machine, folder, paths.get(machine)), metrics: category === "work" ? session.metrics : null });
   }
   const byTerminal = Object.fromEntries(bindings.all.filter(b => b.labeled && titles.has(b.id))
     .sort((a, b) => a.address.localeCompare(b.address))

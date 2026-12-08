@@ -27,9 +27,17 @@ export class SessionFeed {
     this.jobs = new Map();
     this.snapshots = new Map();
     this.attachments = new Map();
+    this.folders = new Map();
+    this.paths = new Map();
   }
 
-  sync(machines, bindings, cx) {
+  sync(machines, bindings, cx, projects = []) {
+    this.folders = new Map();
+    for (const { machine = null, folder } of projects) {
+      if (typeof folder !== "string") continue;
+      if (!this.folders.has(machine)) this.folders.set(machine, []);
+      this.folders.get(machine).push(folder);
+    }
     const ready = new Set(machines.filter(m => m.layout === "ready").map(m => m.name));
     this.ready = ready;
     this.attachments = new Map();
@@ -38,7 +46,10 @@ export class SessionFeed {
       this.attachments.get(machine).push(sessionID);
     }
     for (const machine of this.snapshots.keys()) {
-      if (!ready.has(machine)) this.snapshots.delete(machine);
+      if (!ready.has(machine)) {
+        this.snapshots.delete(machine);
+        this.paths.delete(machine);
+      }
     }
     for (const machine of ready) {
       if (this.jobs.has(machine)) continue;
@@ -53,11 +64,13 @@ export class SessionFeed {
     try {
       while (this.ready.has(machine)) {
         try {
-          const packet = await bridgeRequest(machine, { state, attached: this.attachments.get(machine) ?? [] });
+          const packet = await bridgeRequest(machine, { state, attached: this.attachments.get(machine) ?? [],
+            folders: this.folders.get(machine) ?? [] });
           if (!this.ready.has(machine)) return;
           failures = 0;
           state = packet.state;
           this.snapshots.set(machine, packet.sessions);
+          this.paths.set(machine, packet.paths ?? {});
           this.update(cx);
         } catch {
           if (!this.ready.has(machine)) return;

@@ -115,7 +115,7 @@ test("an unattached session opens in the owning Space once, and cannot create a 
   const f = fixture();
   f.spaces.push({ id: "home", machine: null, tabs: [] });
   f.shared["trin.projects.v1"].projects.push({ id: "nested", space: "home", folder: "/project/src" });
-  f.setSessions([session("detached")]);
+  f.setSessions([session("detached", { outcome: "succeeded" })]);
   f.click(byID(f.panel.render(), rowID("detached")));
   f.click(byID(f.panel.render(), rowID("detached")));
   assert.deepEqual(f.commands.map(({ name, args }) => [name, args.space, ...args.argv]),
@@ -126,7 +126,7 @@ test("manual ordering keeps click-to-focus and survives later attachment", () =>
   for (const width of [44, 268]) {
     const f = fixture(width);
     f.attach("one");
-    f.setSessions([session("one"), session("two")]);
+    f.setSessions([session("one"), session("two", { running: true })]);
     const root = f.panel.render(), first = byID(root, rowID("one")), second = byID(root, rowID("two"));
     first.handlers["on_mouse_down:left"](mouse(10), f.cx);
     second.handlers.on_mouse_move(mouse(50, 40), f.cx);
@@ -155,7 +155,7 @@ test("the session rail uses the project icon and can expand without resizing quo
 
 test("Sessions reserves the model icon column without rendering a provider mark or initial", () => {
   const f = fixture();
-  f.setSessions([session("work", { metrics: { meta: { modelID: "gpt-fixture", providerID: "openai",
+  f.setSessions([session("work", { running: true, metrics: { meta: { modelID: "gpt-fixture", providerID: "openai",
     variant: "medium", modelFromHistory: true } } })]);
   const row = byID(f.panel.render(), `agent-${key("work")}-model`);
   const [spacer, content] = row.childNodes;
@@ -192,4 +192,14 @@ test("spaces rail shows all project avatars even for folded machines and selects
   row.handlers.on_click();
   assert.equal(commands.at(-1).name, "space.select");
   assert.equal(commands.at(-1).args.id, "space");
+});
+
+test("work hides a closed, seen session; the menu closes a tab or acknowledges a result", () => {
+  const f = fixture();
+  f.setSessions([session("old", { outcome: "succeeded", time: { created: now, idle: now, viewed: now } })]);
+  assert.equal(byID(f.panel.render(), rowID("old")), undefined);
+  f.attach("old");
+  f.setSessions([session("old", { outcome: "succeeded", time: { created: now, idle: now, viewed: now } })]);
+  byID(f.panel.render(), rowID("old")).handlers["on_mouse_down:right"](mouse(10), f.cx);
+  assert.equal(f.commands.at(-1).args.props.sessionMenu.tab, "tab");
 });

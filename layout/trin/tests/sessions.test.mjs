@@ -115,3 +115,10 @@ test("opening lock is per machine/session; a label or the 15-second deadline rel
   assert.equal(pending.begin(id, now + 3), true);
   assert.equal(pending.begin(id, now + 15003), true);
 });
+
+test("project match resolves symlinked spellings reported by the machine", () => {
+  const projects = [{ machine: "srv", folder: "/home/u" }, { machine: "srv", folder: "/home/u/projects/app" }];
+  const paths = { "/home/u/projects/app": "/data/u/projects/app" };
+  assert.equal(projectFor(projects, "srv", "/data/u/projects/app/.worktrees/x", paths)?.folder, "/home/u/projects/app");
+  assert.equal(projectFor(projects, "srv", "/data/u/projects/other", paths), null);
+});

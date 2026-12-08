@@ -102,14 +102,14 @@ export default class Agents extends View {
     const topologyChanged = signature !== this.topology;
     if (topologyChanged) {
       this.topology = signature;
-      this.feed.sync(hosts, bindings, cx);
+      this.feed.sync(hosts, bindings, cx, projects);
     }
     if (topologyChanged || fromBridge) this.applySnapshot(bindings, projects, now, cx);
     this.syncClock(now, cx);
   }
 
   applySnapshot(bindings, projects, now, cx) {
-    const { rows, projection } = buildSessions(this.feed.snapshots, bindings, projects, now);
+    const { rows, projection } = buildSessions(this.feed.snapshots, bindings, projects, now, this.feed.paths);
     if (!sameProjection(projection, shared(SESSIONS_KEY))) setShared(SESSIONS_KEY, projection);
     const count = rows.filter(row => row.attention).length;
     const badge = count ? String(count) : null;
@@ -193,7 +193,7 @@ export default class Agents extends View {
       sessionError("Не удалось определить каталог сессии.");
       return;
     }
-    const project = projectFor(projectState()?.projects ?? [], machine, folder);
+    const project = projectFor(projectState()?.projects ?? [], machine, folder, this.feed?.paths?.get(machine));
     const space = openingSpace({ ...row, project }, list, this.lastActiveSpaces.get(machine));
     if (!space) {
       sessionError("На машине сессии нет открытого пространства.");
@@ -204,18 +204,35 @@ export default class Agents extends View {
     run("tab.new", { space: space.id, folder, argv: ["opencode", "--session", sessionID] });
   }
 
+  closeSession(cx) {
+    const { id, machine, sessionID, tab } = this.menu;
+    if (tab) {
+      // Same rule as the tab strip: a running tab is put away, not killed.
+      const current = spaces().flatMap(s => s.tabs).find(t => t.id === tab);
+      if (current) run(current.status === "working" || current.status === "blocked" ? "tab.settle" : "tab.close", { id: tab });
+      closeOverlay(props().overlay);
+      return;
+    }
+    // No terminal: acknowledge the finished result so the row leaves the list.
+    this.runMenuAction(cx, id, () => bridgeRequest(machine, { action: "view", sessionID }), "Не удалось закрыть сессию.");
+  }
+
   moveCategory(cx) {
     const { id, machine, sessionID, category } = this.menu;
+    this.runMenuAction(cx, id, () => bridgeRequest(machine, { action: "move", sessionID, category }), "Не удалось перенести сессию.");
+  }
+
+  runMenuAction(cx, id, action, failure) {
     if (pendingMoves.has(id)) return;
     pendingMoves.add(id);
     this.moving = true;
     cx.notify();
     cx.spawn(async cx => {
       try {
-        await bridgeRequest(machine, { action: "move", sessionID, category });
+        await action();
         if (!this.closed) closeOverlay(props().overlay);
       } catch {
-        sessionError("Не удалось перенести сессию.");
+        sessionError(failure);
       } finally {
         pendingMoves.delete(id);
         this.moving = false;
@@ -225,18 +242,25 @@ export default class Agents extends View {
   }
 
   renderMenu(t) {
-    const label = this.menu.category === "work" ? "Перенести в рабочие" : "Перенести в фоновые";
-    return v_flex().id("session-menu").track_focus(this.menuFocus).p(5).bg(t.popover).text_size(13)
+    const move = this.menu.category === "work" ? "Перенести в рабочие" : "Перенести в фоновые";
+    const items = [["session-close", "Закрыть", cx => this.closeSession(cx)], ["session-move", move, cx => this.moveCategory(cx)]];
+    this.menuAt ??= 0;
+    const item = ([id, label, action], i) => h_flex().id(id).h(32).px(9).rounded(6).items_center()
+      .text_color(this.moving ? t.muted : t.foreground)
+      .when(i === this.menuAt && !this.moving, el => el.bg(t.selected))
+      .when(!this.moving, el => el.hover(s => s.bg(t.hover)).cursor_pointer().on_click((_e, cx) => action(cx)))
+      .child(label);
+    return v_flex().id("session-menu").track_focus(this.menuFocus).p(5).gap(2).bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") closeOverlay(props().overlay);
-        else if (e.key === "enter" && !this.moving) this.moveCategory(cx);
+        else if ((e.key === "down" || e.key === "up") && !this.moving) {
+          this.menuAt = (this.menuAt + (e.key === "down" ? 1 : items.length - 1)) % items.length;
+          cx.notify();
+        } else if (e.key === "enter" && !this.moving) items[this.menuAt][2](cx);
         else return;
         cx.stop_propagation();
       })
-      .child(h_flex().id("session-move").h(32).px(9).rounded(6).items_center()
-        .text_color(this.moving ? t.muted : t.foreground)
-        .when(!this.moving, el => el.hover(s => s.bg(t.hover)).cursor_pointer().on_click((_e, cx) => this.moveCategory(cx)))
-        .child(this.moving ? "Переносим…" : label));
+      .children(this.moving ? [div().h(32).px(9).flex().items_center().text_color(t.muted).child("Выполняем…")] : items.map(item));
   }
 
   cancelDrag(cx) {
@@ -278,6 +302,7 @@ export default class Agents extends View {
         this.cancelDrag(cx);
         openOverlay({ mod: "trin-agents", kind: "popup", width: 220, props: { sessionMenu: {
           id, machine: row.machine, sessionID: row.sessionID, category: row.category === "work" ? "background" : "work",
+          tab: row.terminal?.tab ?? null,
         } } });
       })
       .on_mouse_move((event, cx) => {
@@ -353,7 +378,9 @@ export default class Agents extends View {
     };
     const switchLabel = `Рабочие ${count("work")} · Фоновые ${count("background")}`;
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .when(!collapsed, el => el.child(h_flex().w_full().px(8).py(5).gap(4).flex_none().text_size(11)
+      .when(!collapsed, el => el.child(h_flex().id("sessions-title").h(28).flex_none().pl(16).pr(10).items_center()
+        .text_size(11).text_color(t.dim).child("Сессии")))
+      .when(!collapsed, el => el.child(h_flex().w_full().px(8).pb(5).gap(4).flex_none().text_size(11)
         .children(CATEGORIES.map(([category, label]) => pill(category, label)))))
       .when(collapsed, el => el.child(h_flex().h(32).flex_none().items_center().justify_center()
         .child(h_flex().id("sessions-switch-mode").size(28).gap(2).rounded(5).items_center().justify_center().cursor_pointer()

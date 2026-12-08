@@ -20,6 +20,7 @@ import zlib
 
 DAY = 86_400_000
 PAGE_SIZE = 50
+MAX_PAGES = 40
 SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]+")
 METRIC_EVENTS = {
     "session.usage.updated", "session.step.started", "session.step.ended", "session.step.failed",
@@ -69,7 +70,7 @@ class API:
             raise Unavailable()
         self.identity = digest([self.url, health["pid"]])
 
-    def request(self, path, *, payload=None, **query):
+    def request(self, path, *, payload=None, method=None, **query):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise Unavailable()
@@ -77,7 +78,7 @@ class API:
         headers = self.headers.copy()
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, headers=headers, method="GET" if payload is None else "PATCH",
+        request = urllib.request.Request(url, headers=headers, method=method or ("GET" if payload is None else "PATCH"),
                                          data=None if payload is None else json.dumps(payload).encode())
         with self.opener.open(request, timeout=min(2, remaining)) as response:
             data = response.read(4 * 1024 * 1024 + 1)
@@ -221,6 +222,15 @@ def move_session(api, sid, target):
     api.request(path, payload={"metadata": metadata})
 
 
+def view_session(api, sid):
+    # Closing a finished row without a terminal acknowledges its result, the
+    # same way opening it in a TUI would; the session itself is untouched.
+    path = session_path(sid)
+    idle = (api.get(path)["data"].get("time") or {}).get("idle")
+    if isinstance(idle, (int, float)):
+        api.request(path + "/view", payload={"idle": idle}, method="POST")
+
+
 def read_sessions(api, attached, now):
     active = {sid for sid, value in api.get("/api/session/active")["data"].items()
               if value.get("type") == "running"}
@@ -334,15 +344,20 @@ def advance_duration(api, path, previous):
 
     for mid in state["open"].copy():
         account(api.get(path + "/" + quote(mid, safe=""))["data"])
-    query = {"cursor": state["cursor"]} if state.get("cursor") else {"order": "asc"}
-    page = api.get(path, limit=PAGE_SIZE, type="assistant", **query)
-    for message in page["data"]:
-        if message["type"] == "assistant" and message["id"] > state["id"]:
-            account(message)
-            state["id"] = message["id"]
-    cursor = (page.get("cursor") or {}).get("next")
-    state["cursor"] = cursor or state.get("cursor")
-    state["ready"] = len(page["data"]) < PAGE_SIZE or not cursor
+    # Catch up on a long history within this call's budget instead of one
+    # page per long poll; otherwise an idle session shows no time for minutes.
+    for _ in range(MAX_PAGES):
+        query = {"cursor": state["cursor"]} if state.get("cursor") else {"order": "asc"}
+        page = api.get(path, limit=PAGE_SIZE, type="assistant", **query)
+        for message in page["data"]:
+            if message["type"] == "assistant" and message["id"] > state["id"]:
+                account(message)
+                state["id"] = message["id"]
+        cursor = (page.get("cursor") or {}).get("next")
+        state["cursor"] = cursor or state.get("cursor")
+        state["ready"] = len(page["data"]) < PAGE_SIZE or not cursor
+        if state["ready"] or time.monotonic() >= api.deadline - 1.5:
+            break
     state["open"] = dict(list(state["open"].items())[-4:])
     return state
 
@@ -506,7 +521,24 @@ def follow(api, request, started):
         if same_service and previous.get("attached") == sorted(attached):
             events = wait_events(response, sock, started + 15, work_ids)
         rows, state = snapshot(api, attached, previous if same_service else {}, events, int(time.time() * 1000))
-    return {"ok": True, "sessions": rows, "state": {**state, "identity": api.identity, "attached": sorted(attached)}}
+    return {"ok": True, "sessions": rows, "paths": real_paths(rows, request.get("folders", [])),
+            "state": {**state, "identity": api.identity, "attached": sorted(attached)}}
+
+
+def real_paths(rows, folders):
+    # Projects and OpenCode can spell one folder differently (/home vs a
+    # symlinked /mnt/data path). Resolve both on the machine that owns them.
+    paths = {row["location"]["directory"] for row in rows if isinstance(row["location"].get("directory"), str)}
+    paths.update(folder for folder in folders[:256] if isinstance(folder, str))
+    result = {}
+    for path in paths:
+        try:
+            real = os.path.realpath(path)
+        except (OSError, ValueError):
+            continue
+        if real != path:
+            result[path] = real
+    return result
 
 
 def pack_state(state):
@@ -540,6 +572,9 @@ def main():
         api = API(started + 19)
         if request.get("action") == "move":
             move_session(api, request["sessionID"], request["category"])
+            result = {"ok": True}
+        elif request.get("action") == "view":
+            view_session(api, request["sessionID"])
             result = {"ok": True}
         else:
             if request.get("state"):
