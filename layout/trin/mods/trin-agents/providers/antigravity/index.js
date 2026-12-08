@@ -44,5 +44,7 @@ export default {
   bridge: "mods/trin-agents/providers/antigravity/bridge.py",
   logo: "mods/trin-agents/providers/antigravity/logo.svg",
   metrics: true,
+  // agy's conversation index lags behind the TUI; Herdr-core reads the terminal directly.
+  terminalStatus: true,
   view: true,
 };

@@ -177,6 +177,19 @@ test("project match resolves symlinked spellings reported by the machine", () =>
   assert.equal(projectFor(projects, "srv", "/data/user/projects/other", paths), null);
 });
 
+test("an Antigravity window that Herdr-core sees working shows the session working even if agy's index is late", () => {
+  const id = "594d5079-0975-4051-ab55-87d2218a0de8";
+  const t = { address: "box/t1", machine: "box", state: "live", foreground: { name: "agy", argv: ["agy"] },
+    labels: { "agy.conversation": id }, status: { app: "antigravity", state: "working" } };
+  const row = (state, extra = {}) => buildSessions(new Map([["box", [{ provider: "antigravity", id, title: "x", running: false,
+    outcome: "succeeded", metrics: { meta: { durationMode: "turn", durationRunning: false } }, ...extra }]]]),
+    bindTerminals([{ ...t, status: { ...t.status, state } }], [], []), []).rows[0];
+  assert.equal(row("working").status, "working");
+  assert.equal(row("working").metrics.meta.durationRunning, true);
+  assert.equal(row("blocked").status, "blocked");
+  assert.equal(row("idle").status, "idle");
+});
+
 test("Antigravity windows started without the hook are bound by --conversation in argv", async () => {
   const { default: agy } = await import("../mods/trin-agents/providers/antigravity/index.js");
   const id = "594d5079-0975-4051-ab55-87d2218a0de8";

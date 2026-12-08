@@ -45,6 +45,8 @@ export function bindTerminals(terminals, panes, spaces, focused) {
     const item = { ...binding, id, address, machine, focused: isFocused, pane: p?.pane, tab: target?.tab.id,
       visible: Boolean(target?.space.active && (target.tab.active || isFocused)),
       space: target?.space.id, blocked: p?.status === "blocked",
+      // Herdr-core's own reading of the program in this terminal: working, blocked or idle.
+      state: typeof terminal.status?.state === "string" ? terminal.status.state : null,
       rank: isFocused ? 2 : target?.tab.active ? 1 : 0 };
     all.push(item);
     if (!preferred.has(id) || preferred.get(id).rank < item.rank) preferred.set(id, item);

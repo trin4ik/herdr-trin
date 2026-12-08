@@ -59,10 +59,15 @@ export function buildSessions(snapshots, bindings, projects, paths = new Map()) 
     const notify = list === "work";
     const unseen = Boolean(session.unread && !terminal?.focused);
     const { folder } = session;
-    const status = session.running ? (terminal?.blocked ? "blocked" : "working")
+    // Some tools update their own index late; their open terminal is the live truth.
+    const live = provider.terminalStatus ? terminal?.state : null;
+    const running = session.running || live === "working" || live === "blocked";
+    const blocked = terminal?.blocked || live === "blocked";
+    const status = running ? (blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
     const model = provider.model?.(terminal?.model || session.model);
     let metrics = notify ? session.metrics : null;
+    if (metrics?.meta && running && !session.running) metrics = { ...metrics, meta: { ...metrics.meta, durationRunning: true } };
     if (notify && (terminal?.contextTokens != null || terminal?.contextLimit != null)) {
       metrics = { ...metrics, meta: { ...metrics?.meta,
         contextTokens: terminal.contextTokens ?? metrics?.meta?.contextTokens,
