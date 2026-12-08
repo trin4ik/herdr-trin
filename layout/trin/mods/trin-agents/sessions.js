@@ -1,5 +1,6 @@
 // Join authoritative OpenCode snapshots with windows and project registry data.
 import { sessionAddress } from "./binding.js";
+import { BUILTINS } from "./categories.js";
 
 export const SESSIONS_KEY = "trin.sessions.v2";
 export const DAY = 24 * 60 * 60 * 1000;
@@ -34,26 +35,29 @@ export function projectFor(projects, machine, folder, paths = {}) {
   return best;
 }
 
-export function buildSessions(snapshots, bindings, projects, now, paths = new Map()) {
+export function buildSessions(snapshots, bindings, projects, now, paths = new Map(), categories = BUILTINS) {
   const rows = new Map(), titles = new Map();
+  const byCategory = new Map(categories.map(item => [item.id, item]));
   for (const [machine, sessions] of snapshots) for (const session of sessions) {
     const id = sessionAddress(machine, session.id);
     const title = session.title || "OpenCode";
     titles.set(id, title);
-    const terminal = bindings.preferred.get(id), category = sessionCategory(session);
+    const terminal = bindings.preferred.get(id), tagged = sessionCategory(session);
+    if (!tagged) continue;
+    const { id: category, notify } = byCategory.get(tagged) ?? byCategory.get("background");
     const time = session.time ?? {};
     const recent = [time.idle, time.created, time.updated].some(stamp => Number.isFinite(stamp) && stamp >= now - DAY);
     const unseen = time.idle > (time.viewed ?? 0) && !terminal?.focused;
-    // Work lists what is open, running or has an unread result; closing the
-    // tab of a seen session removes it. Quiet categories keep a day of history.
+    // The built-in work inbox keeps unread results. The other categories
+    // keep recent sessions regardless of their notification setting.
     const shown = terminal || session.running || (category === "work" ? unseen && Boolean(session.outcome) : recent);
-    if (!category || !shown) continue;
+    if (!shown) continue;
     const folder = session.location?.directory;
-    const status = session.running ? (category === "work" && terminal?.blocked ? "blocked" : "working")
+    const status = session.running ? (notify && terminal?.blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
-    rows.set(id, { id, sessionID: session.id, machine, folder, category, terminal, title, status,
-      attention: category === "work" && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
-      project: projectFor(projects, machine, folder, paths.get(machine)), metrics: category === "work" ? session.metrics : null });
+    rows.set(id, { id, sessionID: session.id, machine, folder, category, notify, terminal, title, status,
+      attention: notify && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
+      project: projectFor(projects, machine, folder, paths.get(machine)), metrics: notify ? session.metrics : null });
   }
   const byTerminal = Object.fromEntries(bindings.all.filter(b => b.labeled && titles.has(b.id))
     .sort((a, b) => a.address.localeCompare(b.address))

@@ -23,8 +23,8 @@ export function spaceAvatar(space, t) {
       .child([...(space?.name ?? "")][0]?.toUpperCase() ?? "?"));
 }
 
-export function statusIndicator(t, status) {
-  const color = t[status] ?? t.dim;
+export function statusIndicator(t, status, notify = true) {
+  const color = status === "done" && !notify ? t.muted : t[status] ?? t.dim;
   if (status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900).tooltip("В работе");
   if (status === "blocked") return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().tooltip("Нужно ваше действие").child("!");
   if (status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim).tooltip("Ожидает");

@@ -22,6 +22,7 @@ DAY = 86_400_000
 PAGE_SIZE = 50
 MAX_PAGES = 40
 SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]+")
+CATEGORY_ID = re.compile(r"[a-z0-9._-]{1,64}")
 METRIC_EVENTS = {
     "session.usage.updated", "session.step.started", "session.step.ended", "session.step.failed",
     "session.compaction.ended", "session.revert.staged", "session.revert.cleared",
@@ -207,7 +208,7 @@ def category(session):
 
 
 def move_session(api, sid, target):
-    if target not in ("work", "background"):
+    if not isinstance(target, str) or not CATEGORY_ID.fullmatch(target):
         raise Unavailable()
     path = session_path(sid)
     session = api.get(path)["data"]
@@ -472,11 +473,11 @@ def counts(api, work, sessions, active, shells):
     return result
 
 
-def snapshot(api, attached, previous, events, now):
+def snapshot(api, attached, previous, events, now, notify_categories=frozenset({"work"})):
     end = api.deadline
     sessions, active = read_sessions(api, attached, now)
     visible = {sid: s for sid, s in sessions.items() if s and category(s)}
-    work = {sid: s for sid, s in visible.items() if category(s) == "work"}
+    work = {sid: s for sid, s in visible.items() if category(s) in notify_categories}
     api.deadline = min(end, time.monotonic() + 1)
     shells = shells_for_work(api, previous.get("shells"), events, now) if work else {"items": []}
     activity = counts(api, work, sessions, active, shells)
@@ -515,14 +516,18 @@ def follow(api, request, started):
     previous = request.get("state") or {}
     same_service = previous.get("identity") == api.identity
     attached = set(request.get("attached", []))
+    notify_categories = sorted({value for value in request.get("notifyCategories", ["work"])
+                                if isinstance(value, str) and CATEGORY_ID.fullmatch(value)})
     work_ids = set(previous.get("metrics", {}))
     events = set()
     with subscribe(api) as (response, sock):
-        if same_service and previous.get("attached") == sorted(attached):
+        if (same_service and previous.get("attached") == sorted(attached)
+                and previous.get("notifyCategories") == notify_categories):
             events = wait_events(response, sock, started + 15, work_ids)
-        rows, state = snapshot(api, attached, previous if same_service else {}, events, int(time.time() * 1000))
+        rows, state = snapshot(api, attached, previous if same_service else {}, events,
+                               int(time.time() * 1000), frozenset(notify_categories))
     return {"ok": True, "sessions": rows, "paths": real_paths(rows, request.get("folders", [])),
-            "state": {**state, "identity": api.identity, "attached": sorted(attached)}}
+            "state": {**state, "identity": api.identity, "attached": sorted(attached), "notifyCategories": notify_categories}}
 
 
 def real_paths(rows, folders):

@@ -2,7 +2,8 @@
 // headers, avatars and rail. Only identity/lifetime changes; cwd is session data.
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, machines, focused, run, nextCommand, theme, props, layout, notify, knownAgents, openOverlay, checking } from "herdr";
+import { spaces, agents, machines, focused, run, nextCommand, theme, props, layout, notify, knownAgents, openOverlay,
+  checking, shared, setShared } from "herdr";
 import { MARK, freshID, liveSpace, machineReady, projectForSpace, selectedProject } from "./data.js";
 import { read, write, command, overlay } from "./cache.js";
 import { initSurface, renderSurface, renderStatus } from "./ui.js";
@@ -10,6 +11,9 @@ import { disposeRemoteFolderPicker } from "./remote-picker.js";
 import { ProjectIcons, projectIcon } from "./project-icons.js";
 import { herdrCommand, ProjectSync } from "./projects.js";
 import { isCreationTab } from "./reconcile.js";
+import { CategoryStore } from "./category-store.js";
+import { CATEGORIES_KEY, STORAGE_MACHINE_KEY, categoryMachine } from "./categories.js";
+import { initCategoryForm, renderCategoryForm } from "./category-form.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -23,6 +27,7 @@ export default class Projects extends View {
   init(_props, cx) {
     this.closed = false;
     const surface = props()?.surface;
+    if (surface === "category-form") { initCategoryForm(this, cx); return; }
     if (surface && surface !== "status") { initSurface(this, cx); return; }
     this.pressed = null; this.over = null;
     this.nativeFocus = focusedSpace();
@@ -31,6 +36,7 @@ export default class Projects extends View {
     // Sidebar and overlays are presentation only, avoiding duplicate consumers.
     if (surface !== "status" || checking()) return;
     this.projects = new ProjectSync(read(), projects => this.publish(projects), cx => this.queueSync(cx));
+    this.categories = new CategoryStore(() => this.publishCategories());
     this.queueSync(cx);
     // A single owner processes project actions; overlays/empty blocks never do.
     cx.spawn(async cx => {
@@ -45,9 +51,14 @@ export default class Projects extends View {
 
   close() {
     this.closed = true;
+    if (this.categoryForm) {
+      this.name?.release();
+      this.emoji?.release();
+    }
     this.icons?.close();
     this.updateTask?.cancel();
     this.projects?.close();
+    this.categories?.close();
     disposeRemoteFolderPicker(this);
   }
 
@@ -57,6 +68,9 @@ export default class Projects extends View {
       this.updateTask = null;
       if (this.closed) return;
       this.projects.sync(cx);
+      const hosts = machines();
+      this.categories.sync(categoryMachine(hosts, shared(STORAGE_MACHINE_KEY)?.machine), hosts, cx);
+      this.publishCategories();
       this.syncWorkspace();
       if (this.reconcileTask) { this.reconcileAgain = true; return; }
       this.reconcileTask = true;
@@ -72,6 +86,12 @@ export default class Projects extends View {
         }
       });
     });
+  }
+
+  publishCategories() {
+    const { machine, status, categories } = this.categories;
+    const snapshot = { machine, status, categories };
+    if (JSON.stringify(shared(CATEGORIES_KEY)) !== JSON.stringify(snapshot)) setShared(CATEGORIES_KEY, snapshot);
   }
 
   publish(projects) {
@@ -295,9 +315,10 @@ export default class Projects extends View {
   }
 
   render(cx) {
+    if (props()?.surface === "category-form") return renderCategoryForm(this);
     if (props()?.surface === "status") {
       const topology = JSON.stringify([machines(), spaces().map(s => [s.id, s.name, s.named, s.folder, s.active,
-        s.tabs.filter(tab => isCreationTab(tab.name)).map(tab => tab.id)]), focusedSpace()]);
+        s.tabs.filter(tab => isCreationTab(tab.name)).map(tab => tab.id)]), focusedSpace(), shared(STORAGE_MACHINE_KEY)]);
       if (topology !== this.topology) {
         this.topology = topology;
         this.queueSync(cx);

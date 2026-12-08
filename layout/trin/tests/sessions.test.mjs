@@ -83,7 +83,7 @@ test("inheritance, archive, recency, and quiet statuses are independent of the t
   const { rows } = buildSessions(new Map([[null, sessions]]), bindings, [], now);
   assert.deepEqual(rows.map(r => [r.sessionID, r.category, r.status, r.attention]), [
     ["ses_work", "work", "done", true], ["ses_quiet", "background", "failed", false],
-    ["ses_custom", "custom-id", "idle", false], ["ses_open", "work", "idle", false],
+    ["ses_custom", "background", "idle", false], ["ses_open", "work", "idle", false],
     ["ses_running", "work", "working", false],
   ]);
   assert.equal(rows[1].metrics, null);

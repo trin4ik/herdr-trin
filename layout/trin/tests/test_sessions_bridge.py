@@ -103,14 +103,40 @@ class BridgeTests(unittest.TestCase):
                     "herdr": {"owner": "ses_a", "category": "work", "extra": 7}})
         path = "/api/session/ses_a"
         api = API({path: {"data": s}})
-        bridge.move_session(api, "ses_a", "background")
+        bridge.move_session(api, "ses_a", "custom-id_1.prod")
         self.assertEqual(api.calls, [
             ("GET", path, {}), ("PATCH", path, {"metadata": {"extension": {"keep": True},
-             "herdr": {"owner": "ses_a", "category": "background", "extra": 7}}}),
+             "herdr": {"owner": "ses_a", "category": "custom-id_1.prod", "extra": 7}}}),
         ])
         self.assertEqual(s["metadata"]["herdr"]["category"], "work")
-        with self.assertRaises(bridge.Unavailable):
-            bridge.move_session(api, "ses_a", "arbitrary")
+        for invalid in (None, "", "Uppercase", "a" * 65, "x/y", "x\n"):
+            with self.assertRaises(bridge.Unavailable):
+                bridge.move_session(api, "ses_a", invalid)
+        self.assertEqual(len(api.calls), 2)
+
+    def test_follow_collects_metrics_only_for_the_current_notify_list(self):
+        def tagged(sid, category):
+            return session(sid, metadata={"herdr": {"owner": sid, "category": category}})
+
+        rows = [tagged("ses_work", "work"), tagged("ses_custom", "custom"), tagged("ses_quiet", "quiet")]
+        api = API({"/api/session": {"data": rows}, "/api/session/active": {"data": {}}, "/api/debug/location": [],
+                   "/api/session/ses_custom/message": {"data": []}, "/api/session/ses_quiet/message": {"data": []}})
+
+        @contextmanager
+        def subscribe(_):
+            yield None, None
+
+        with (patch.object(bridge, "subscribe", subscribe),
+              patch.object(bridge.time, "time", return_value=NOW / 1000),
+              patch.object(bridge, "wait_events", side_effect=AssertionError("changed notify list should read immediately"))):
+            first = bridge.follow(api, {"notifyCategories": ["custom"]}, time.monotonic())
+            self.assertEqual([r["id"] for r in first["sessions"] if "metrics" in r], ["ses_custom"])
+            self.assertEqual({path for _, path, _ in api.calls if path.endswith("/message")}, {"/api/session/ses_custom/message"})
+            api.calls.clear()
+            second = bridge.follow(api, {"state": first["state"], "notifyCategories": ["quiet"]}, time.monotonic())
+            self.assertEqual([r["id"] for r in second["sessions"] if "metrics" in r], ["ses_quiet"])
+            self.assertEqual(set(second["state"]["metrics"]), {"ses_quiet"})
+            self.assertEqual({path for _, path, _ in api.calls if path.endswith("/message")}, {"/api/session/ses_quiet/message"})
 
     def test_quiet_only_snapshots_do_not_read_history_models_or_shells(self):
         quiet = session("ses_quiet", parentID="ses_parent",
