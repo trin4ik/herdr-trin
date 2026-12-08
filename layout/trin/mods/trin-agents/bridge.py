@@ -197,14 +197,15 @@ def session_path(sid):
 
 
 def category(session):
-    if session["time"].get("archived") is not None:
+    # A subagent lives only inside its root session, whatever its metadata says.
+    if session["time"].get("archived") is not None or session.get("parentID"):
         return None
     tag = (session.get("metadata") or {}).get("herdr")
     if isinstance(tag, dict) and tag.get("owner") == session["id"]:
         value = tag.get("category")
         if isinstance(value, str) and value.strip():
             return value
-    return None if session.get("parentID") else "work"
+    return "work"
 
 
 def move_session(api, sid, target):

@@ -6,10 +6,11 @@ export const SESSIONS_KEY = "trin.sessions.v2";
 export const DAY = 24 * 60 * 60 * 1000;
 
 export function sessionCategory(session) {
-  if (session.time?.archived != null) return null;
+  // A subagent lives only inside its root session, whatever its metadata says.
+  if (session.time?.archived != null || session.parentID) return null;
   const tag = session.metadata?.herdr;
   if (tag?.owner === session.id && typeof tag.category === "string" && tag.category.trim()) return tag.category;
-  return session.parentID ? null : "work";
+  return "work";
 }
 
 function directory(path) {

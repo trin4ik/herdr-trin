@@ -139,11 +139,11 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual({path for _, path, _ in api.calls if path.endswith("/message")}, {"/api/session/ses_quiet/message"})
 
     def test_quiet_only_snapshots_do_not_read_history_models_or_shells(self):
-        quiet = session("ses_quiet", parentID="ses_parent",
-                        metadata={"herdr": {"owner": "ses_quiet", "category": "background"}, "secret": "not output"})
+        quiet = session("ses_quiet", metadata={"herdr": {"owner": "ses_quiet", "category": "background"}, "secret": "not output"})
         inherited = session("ses_child", parentID="ses_quiet", metadata=quiet["metadata"])
+        tagged = session("ses_tagged", parentID="ses_quiet", metadata={"herdr": {"owner": "ses_tagged", "category": "work"}})
         archived = session("ses_archive", time={"updated": NOW, "archived": NOW})
-        api = API({"/api/session": {"data": [quiet, inherited, archived]}, "/api/session/active": {"data": {}}})
+        api = API({"/api/session": {"data": [quiet, inherited, tagged, archived]}, "/api/session/active": {"data": {}}})
         rows, state = bridge.snapshot(api, set(), {}, set(), NOW)
         self.assertEqual([row["id"] for row in rows], ["ses_quiet"])
         self.assertNotIn("metrics", rows[0])
@@ -243,16 +243,14 @@ class ExplicitCloseTests(unittest.TestCase):
         with self.assertRaises(bridge.Unavailable):
             bridge.close_session(api, "ses_child", 99)
 
-    def test_a_running_plain_subagent_makes_its_nearest_listed_ancestor_busy(self):
+    def test_a_running_subagent_makes_its_root_session_busy(self):
         sessions = {
             "ses_root": session("ses_root"),
-            "ses_mid": session("ses_mid", parentID="ses_root"),
+            "ses_mid": session("ses_mid", parentID="ses_root",
+                               metadata={"herdr": {"owner": "ses_mid", "category": "work"}}),
             "ses_leaf": session("ses_leaf", parentID="ses_mid"),
-            "ses_own": session("ses_own", parentID="ses_root",
-                               metadata={"herdr": {"owner": "ses_own", "category": "work"}}),
-            "ses_owns_child": session("ses_owns_child", parentID="ses_own"),
         }
         api = API({})
         self.assertEqual(bridge.delegated(api, sessions, {"ses_leaf"}), {"ses_root"})
-        self.assertEqual(bridge.delegated(api, sessions, {"ses_owns_child"}), {"ses_own"})
-        self.assertEqual(bridge.delegated(api, sessions, {"ses_own"}), set())
+        self.assertEqual(bridge.delegated(api, sessions, {"ses_mid"}), {"ses_root"})
+        self.assertEqual(bridge.delegated(api, sessions, {"ses_root"}), set())

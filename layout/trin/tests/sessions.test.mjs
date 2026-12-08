@@ -64,16 +64,17 @@ test("a working terminal without a label or resume ID does not create a row", ()
   assert.deepEqual(projection.byTerminal, {});
 });
 
-test("inheritance, archive, recency, and quiet statuses are independent of the terminal title", () => {
+test("subagents (tagged or not), inheritance, archive, recency, and quiet statuses are independent of the terminal title", () => {
   const old = { updated: now - 2 * DAY, created: now - 2 * DAY };
   const recent = { idle: now - 100, created: now - 2 * DAY, updated: now - 100 };
   const sessions = [
     info("ses_work", { time: recent, outcome: "succeeded" }),
-    info("ses_quiet", { parentID: "ses_work", metadata: own("ses_quiet", "background"),
+    info("ses_quiet", { metadata: own("ses_quiet", "background"),
       outcome: "failed", time: recent, metrics: { private: true } }),
     info("ses_custom", { metadata: own("ses_custom", "custom-id") }),
     info("ses_inherited", { parentID: "ses_quiet", metadata: own("ses_quiet", "background"), running: true }),
     info("ses_child", { parentID: "ses_work" }),
+    info("ses_tagged_child", { parentID: "ses_work", metadata: own("ses_tagged_child", "work"), running: true }),
     info("ses_archive", { time: { ...recent, archived: now } }),
     info("ses_stale", { time: old }),
     info("ses_open", { time: old }),
