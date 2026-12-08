@@ -6,7 +6,9 @@
   установленного приложения — источник API. Встроенные моды только читать.
 - Проверять активный layout/ссылки через `herdr-app status`; не затирать symlinks.
 - Не править `shared.json`, `view.json`, `layouts/.state/` руками.
-- `mods/trin-projects/migration.js` публично содержит только пустые seeds.
+- Реестр `trin.projects` хранится в `herdr-core` каждой машины; `trin.projects.v1`
+  — локальный кеш, его пишет только `trin-projects`. Мод согласует проекты со
+  Spaces на готовых машинах командами Herdr, `herdr-app` читает только для сверки.
 - Quotas: default `http://127.0.0.1:8098/v1/quotas`; адрес задаётся в props.endpoint
   блока quotas либо QUOTA_URL в transport.js. Контракт: `../../docs/quota-api.md`.
   Только готовый JSON, без чтения provider credentials. HTTPS для remote, HTTP
@@ -25,8 +27,5 @@
   широкие и узкие строки «Подписок» и карточку подробностей.
 - После изменения мода: `herdr-app check <каталог>`, offline tests, status/errors,
   визуальная проверка; честно перечислять непроверенные состояния в журнале.
-- Projects native mirror — opt-in `trin-projects.enable-native-spaces`:
-  `native.js` планирует имена/порядок и фоновые shell Spaces через команды Herdr.
-  Не писать core docs вручную и не удалять pending при неизвестном результате.
-  Пространства без вкладки API не поддерживает; последний close в mirror-mode
-  восстанавливает shell. Удаление проекта/Space — только явное подтверждение.
+- Закрытие последней вкладки восстанавливает shell Space; удаление проекта и
+  связанного Space — только через явное подтверждение.

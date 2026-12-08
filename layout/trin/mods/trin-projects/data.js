@@ -1,130 +1,65 @@
-// Persistent project identity is never derived from a terminal's live cwd.
 export const KEY = "trin.projects.v1";
 export const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
 export const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+export const emptyDocument = () => ({ version: 1, projects: [] });
 
-export function stateOf(value) {
-  if (value == null) return { version: 1, projects: [], selected: null, ignored: [] };
-  if (value.version !== 1 || !Array.isArray(value.projects) || !Array.isArray(value.ignored)) throw new Error("Неизвестный формат Projects. Реестр не изменён.");
-  const ids = new Set();
+export function documentOf(value) {
+  if (value === null) return emptyDocument();
+  const ids = new Set(), links = new Set();
+  if (value?.version !== 1 || !Array.isArray(value.projects)) throw Error("Неизвестный формат документа Projects.");
   for (const p of value.projects) {
-    if (!p || typeof p.id !== "string" || ids.has(p.id) || typeof p.name !== "string" || typeof p.folder !== "string"
-      || (p.machine !== null && typeof p.machine !== "string") || (p.space !== null && typeof p.space !== "string")) throw new Error("Повреждён реестр Projects. Данные не перезаписаны.");
-    if (p.pending && (!Number.isFinite(p.pending.at) || typeof p.pending.name !== "string" || typeof p.pending.folder !== "string"
-      || !Array.isArray(p.pending.before) || p.pending.before.some(id => typeof id !== "string")
-      || (p.pending.createdSpace != null && typeof p.pending.createdSpace !== "string"))) throw new Error("Повреждена запись запуска Projects. Данные не перезаписаны.");
+    if (!p?.id || typeof p.id !== "string" || ids.has(p.id) || typeof p.name !== "string" || !p.name.trim()
+      || !validFolder(p.folder) || typeof p.color !== "string"
+      || (p.space !== null && (typeof p.space !== "string" || !p.space || p.space.includes("/") || links.has(p.space)))) {
+      throw Error("Повреждена запись в документе Projects.");
+    }
     ids.add(p.id);
+    if (p.space) links.add(p.space);
   }
   return value;
 }
 
-export const liveSpace = (p, sp) => p && sp.find(s => s.id === p.space && (s.machine ?? null) === p.machine);
-export const machineReady = (p, ms) => ms.some(m => (m.name ?? null) === p.machine && m.layout === "ready");
-export const projectForSpace = (state, id) => state.projects.find(p => p.space === id);
+export const nativeID = id => id?.split("/").at(-1) ?? null;
+export const uiID = (id, machine) => id && machine !== null ? `${machine}/${id}` : id;
+export const liveSpace = (p, sp) => p && sp.find(s => s.id === p.space && s.machine === p.machine);
+export const machineReady = (p, ms) => ms.some(m => m.name === p.machine && m.layout === "ready");
+export const projectForSpace = (state, id) => id && state.projects.find(p => p.space === id);
 export const selectedProject = state => state.projects.find(p => p.id === state.selected);
-// A bounded launch lock is distinct from the durable uncertain-result record.
-export const launchLocked = (p, now = Date.now()) => Boolean(p?.pending && !p.pending.failed && now - p.pending.at <= 35000);
+export const freshID = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 export function nextColor(projects) {
   const count = color => projects.filter(p => p.color === color).length;
   return PALETTE.reduce((best, color) => count(color) < count(best) ? color : best);
 }
 
-export function adopt(state, sp, folders = null, resolving = () => false) {
-  const pendingMatches = (p, s) => {
-    const request = p.pending;
-    if (!request || (s.machine ?? null) !== p.machine) return false;
-    if (request.createdSpace) return request.createdSpace === s.id;
-    if (request.before.includes(s.id) || s.name !== request.name) return false;
-    if (resolving(p.machine)) return true;
-    const identity = folders?.(p.machine, request.folder);
-    return s.folder === request.folder || (identity != null && folders(p.machine, s.folder) === identity);
-  };
-  const taken = (p, id) => state.projects.some(other => other.id !== p.id
-    && (other.space === id || other.pending?.createdSpace === id));
-  // Recover an acknowledged-or-still-finishing native launch after hot reload.
-  // Match only a unique new ID against the exact saved request and its baseline.
-  let changed = false;
-  const projects = state.projects.map(p => {
-    if (!p.pending) return p;
-    const request = p.pending;
-    if (request.createdSpace) {
-      if (!taken(p, request.createdSpace) && sp.some(s => pendingMatches(p, s))) {
-        changed = true;
-        return { ...p, space: request.createdSpace, pending: null };
-      }
-      return p; // An acknowledged ID must never fall back to name/cwd guessing.
-    }
-    if (resolving(p.machine)) return p;
-    const matches = sp.filter(s => pendingMatches(p, s) && !taken(p, s.id));
-    if (matches.length === 1 && !state.projects.some(other => other.id !== p.id && pendingMatches(other, matches[0]))) {
-      changed = true;
-      return { ...p, space: matches[0].id, pending: null };
-    }
-    // No timeout-based deletion: an offline/delayed machine can publish this
-    // native Space much later. Keep correlation until a match or explicit retry.
-    return p;
-  });
-  const live = new Set(sp.map(s => s.id));
-  for (const s of sp) {
-    if (projects.some(p => p.space === s.id || pendingMatches(p, s)) || state.ignored.includes(s.id)) continue;
-    const machine = s.machine ?? null, folder = s.folder;
-    if (!validFolder(folder)) continue;
-    const identity = folders?.(machine, folder);
-    const matches = projects.filter(p => p.machine === machine && validFolder(p.folder)
-      && (p.folder === folder || (identity != null && folders(machine, p.folder) === identity)));
-    if (!matches.length || matches.some(p => p.pending || live.has(p.space))) continue;
-    if (resolving(machine) && !matches.some(p => p.folder === folder)) continue;
-    // Reconnect the registered record in place. A second Space cannot create a project.
-    const project = matches.find(p => p.id === state.selected) ?? matches[0];
-    projects[projects.indexOf(project)] = { ...project, space: s.id };
-    changed = true;
+export function migrate(value, legacy, machine) {
+  const document = documentOf(value);
+  const projects = [...document.projects];
+  for (const p of legacy) {
+    if (p.machine !== machine || !validFolder(p.folder) || typeof p.id !== "string"
+      || typeof p.name !== "string" || !p.name.trim()
+      || projects.some(current => current.id === p.id || (value !== null && current.folder === p.folder))) continue;
+    const space = nativeID(p.space ?? p.pending?.createdSpace);
+    projects.push({
+      id: p.id, name: p.name, folder: p.folder, color: p.color ?? nextColor(projects),
+      space: projects.some(current => current.space === space) ? null : space,
+    });
   }
-  let selected = state.selected ?? projects.find(p => sp.some(s => s.id === p.space && s.active))?.id ?? projects[0]?.id ?? null;
-  if (folders) {
-    const groups = new Map(), removed = new Set();
-    for (const p of projects) {
-      const key = folders(p.machine, p.folder);
-      if (key == null || !validFolder(p.folder)) continue;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(p);
-    }
-    for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      // Pending launches and multiple live Spaces are independently reachable.
-      const protectedRows = group.filter(p => p.pending || live.has(p.space));
-      const keeper = protectedRows[0] ?? group.find(p => p.id === selected) ?? group[0];
-      const keep = new Set([keeper.id, ...protectedRows.map(p => p.id)]);
-      for (const p of group) if (!keep.has(p.id)) {
-        removed.add(p.id);
-        if (selected === p.id) selected = keeper.id;
-      }
-    }
-    if (removed.size) return { ...state, projects: projects.filter(p => !removed.has(p.id)), selected };
-  }
-  return !changed && selected === state.selected ? state : { ...state, projects, selected };
+  // A written empty registry is distinct from one that has never been migrated.
+  return value && projects.length === value.projects.length ? value : { version: 1, projects };
 }
 
-export function updateProject(state, id, patch) {
-  return { ...state, projects: state.projects.map(p => p.id === id ? { ...p, ...patch, id: p.id, machine: p.machine } : p) };
+export function updateProject(document, id, patch) {
+  return { ...document, projects: document.projects.map(p => p.id === id ? { ...p, ...patch } : p) };
 }
 
-export function moveProject(state, source, target, after = null) {
-  const a = state.projects.find(p => p.id === source), b = state.projects.find(p => p.id === target);
-  if (!a || !b || a.machine !== b.machine || a === b) return state;
-  const projects = state.projects.filter(p => p.id !== source);
+export function moveProject(document, source, target, after) {
+  const p = document.projects.find(p => p.id === source);
+  if (!p || source === target || !document.projects.some(p => p.id === target)) return document;
+  const projects = document.projects.filter(p => p.id !== source);
   const to = projects.findIndex(p => p.id === target);
-  const before = state.projects.indexOf(a) > state.projects.indexOf(b);
-  projects.splice(to + (after == null ? (before ? 0 : 1) : after ? 1 : 0), 0, a);
-  return { ...state, projects };
-}
-
-export function removeProject(state, id) {
-  const p = state.projects.find(p => p.id === id);
-  if (!p) return state;
-  const projects = state.projects.filter(p => p.id !== id);
-  return { ...state, projects, selected: state.selected === id ? projects[0]?.id ?? null : state.selected,
-    ignored: p.space ? [...new Set([...state.ignored, p.space])] : state.ignored };
+  projects.splice(to + Number(after), 0, p);
+  return { ...document, projects };
 }
 
 export function validFolder(folder) {
@@ -135,9 +70,4 @@ export function directoryName(folder) {
   const separator = folder.startsWith("/") ? /\// : /[\\/]/;
   const path = folder.startsWith("/") ? folder.replace(/\/+$/, "") : folder.replace(/[\\/]+$/, "");
   return path.split(separator).pop() || (folder.startsWith("/") ? "/" : folder);
-}
-
-export function launchArgs(p, extra = {}) {
-  if (!p?.name.trim() || !validFolder(p.folder)) throw new Error("Укажите название и абсолютную директорию проекта в настройках.");
-  return { ...extra, name: p.name, folder: p.folder, machine: p.machine ?? "" };
 }

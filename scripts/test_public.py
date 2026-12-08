@@ -76,6 +76,7 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual((root / asset).read_bytes(),
                                  (installer.ROOT / "layout/trin" / asset).read_bytes())
             self.assertFalse((root / "mods/trin-quotas/gpui-kit.d.ts").exists())
+            self.assertTrue((root / "mods/trin-projects/coredoc.py").is_file())
             with self.assertRaises(ValueError):
                 installer.install(root)
 

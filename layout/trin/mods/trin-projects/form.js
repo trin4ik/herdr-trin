@@ -2,9 +2,10 @@
 // Height is the exact native row budget; scrolling only caps a small viewport.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, InputState, Input, Select, Popup } from "gpui-base";
-import { props, closeOverlay, theme, machines, home, pickFolder, shared } from "herdr";
-import { nextColor, validFolder, updateProject, directoryName } from "./data.js";
-import { read, write, command, target } from "./store.js";
+import { props, closeOverlay, theme, machines, home, pickFolder } from "herdr";
+import { freshID, validFolder, directoryName, machineReady } from "./data.js";
+import { read, command, live, target } from "./cache.js";
+import { saveProject } from "./projects.js";
 import { openRemoteFolderPicker, renderRemoteFolderPicker, cancelRemoteFolderPicker } from "./remote-picker.js";
 
 const machineKey = machine => JSON.stringify(machine);
@@ -29,7 +30,7 @@ export function initProjectForm(view, cx) {
   view.machineListFocus = cx.focus_handle();
   view.pickVersion = 0;
   view.picking = false;
-  view.name.on("submit", () => view.folder.focus());
+  view.name.on("submit", (_e, cx) => live(target()) ? saveProjectForm(view, cx) : view.folder.focus());
   view.folder.on("submit", (_e, cx) => saveProjectForm(view, cx));
   for (const key of ["name", "folder"]) view[key].on("change", (_e, cx) => {
     if (view.fieldErrors[key] || view.error) { delete view.fieldErrors[key]; view.error = ""; cx.notify(); }
@@ -39,7 +40,7 @@ export function initProjectForm(view, cx) {
 }
 
 export function chooseProjectMachine(view, machine, cx) {
-  if (view.editing) return;
+  if (view.editing || view.saving) return;
   if (view.machine !== machine) {
     if (view.remotePicker) cancelRemoteFolderPicker(view, cx);
     view.folderDrafts[machineKey(view.machine)] = view.folder.value();
@@ -82,10 +83,11 @@ export function pickProjectFolder(view, cx) {
 }
 
 export function saveProjectForm(view, cx) {
+  if (view.saving) return;
   const state = read(), p = target();
   if (props()?.project && !p) { view.error = "Проект уже удалён."; cx.notify(); return; }
   let name = view.name.value().trim();
-  let folder = view.folder.value();
+  let folder = live(p) ? p.folder : view.folder.value();
   // Expand only a local user's home. Never send the Mac's home to a remote host.
   if (view.machine === null && (folder === "~" || folder.startsWith("~/"))) folder = home() + folder.slice(1);
   if (!name && validFolder(folder)) { name = directoryName(folder).trim(); view.name.set_value(name); }
@@ -93,18 +95,27 @@ export function saveProjectForm(view, cx) {
   if (!name) view.fieldErrors.name = "Введите название проекта.";
   if (!validFolder(folder)) view.fieldErrors.folder = view.machine === null ? "Укажите полный путь или выберите директорию." : "Укажите полный путь на выбранной машине, например /home/user/project.";
   if (Object.keys(view.fieldErrors).length) { cx.notify(); return; }
-  if (view.machine !== null && !machines().some(m => m.name === view.machine)) {
-    view.error = "Эта машина больше не добавлена. Выберите другую."; cx.notify(); return;
+  if (!machineReady(view, machines())) {
+    view.error = "Дождитесь подключения выбранной машины."; cx.notify(); return;
   }
-  if (state.projects.some(k => k.id !== p?.id && k.machine === view.machine && k.folder === folder)) {
+  if ((!p || p.folder !== folder) && state.projects.some(k => k.id !== p?.id && k.machine === view.machine && k.folder === folder)) {
     view.fieldErrors.folder = "Проект с этой директорией на этой машине уже есть."; cx.notify(); return;
   }
-  const id = p?.id ?? `project:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const next = p ? updateProject(state, id, { name, folder }) : { ...state, projects: [...state.projects,
-    { id, name, folder, machine: view.machine, space: null, color: nextColor(state.projects) }] };
-  write(next);
-  closeOverlay(props().overlay);
-  command("select", id);
+  const id = p?.id ?? `project:${freshID()}`;
+  const windowID = props().overlay, machine = view.machine;
+  view.saving = true;
+  cx.notify();
+  cx.spawn(async cx => {
+    try {
+      await saveProject(machine, id, { name, folder }, !p, Boolean(p && p.folder !== folder));
+      if (!view.closed) { closeOverlay(windowID); command("select", id); }
+    } catch (error) {
+      if (!view.closed) view.error = String(error.message ?? error);
+    } finally {
+      view.saving = false;
+      if (!view.closed) cx.notify();
+    }
+  });
 }
 
 function projectMachineSelect(view) {
@@ -145,7 +156,7 @@ function projectMachineSelect(view) {
 }
 
 export function renderProjectForm(view) {
-  const t = theme(), p = target();
+  const t = theme(), p = target(), linked = live(p);
   if (view.remotePicker) return renderRemoteFolderPicker(view, t);
   const viewport = globalThis.window?.viewport_size?.()?.height;
   const cap = Number.isFinite(viewport) ? Math.max(160, viewport - 48) : 600;
@@ -172,16 +183,17 @@ export function renderProjectForm(view) {
       .child(svg(`mods/workspace-chrome/${p.machine ? "server" : "monitor"}.svg`).size(14).text_color(t.muted))
       .child(div().min_w(0).truncate().child(machineLabel(p.machine))) : projectMachineSelect(view)))
     .child(group("Название", input("name", "Название проекта"), view.fieldErrors.name))
-    .child(group("Корневая директория", h_flex().min_w(0).gap(8).items_center()
+    .child(group("Корневая директория", linked
+      ? h_flex().h(36).min_w(0).items_center().child(div().truncate().tooltip(p.folder).child(p.folder))
+      : h_flex().min_w(0).gap(8).items_center()
       .child(div().flex_1().min_w(0).child(input("folder", "Корневая директория проекта")))
       .child(formButton("project-pick-folder", "Выбрать…", cx => pickProjectFolder(view, cx))
         .disabled(view.picking).tooltip(view.machine === null ? "Выбрать директорию на этом компьютере" : `Выбрать директорию на ${view.machine}`)), view.fieldErrors.folder))
-    .child(div().h(32).flex_none().line_height("16px").text_size(11.5).text_color(t.muted).child(shared("trin.projects.native-spaces") === true
-      ? p ? "Проект связан с родным Space.\nКорень применяется к новым сессиям." : "Родной Space с обычным терминалом.\nФоновый запуск без OpenCode."
-      : view.machine === null ? "Директория на этом компьютере.\nНовые сессии будут открываться здесь."
-        : "Директория на выбранной машине.\nНовые сессии будут открываться здесь."))
+    .child(div().h(32).flex_none().line_height("16px").text_size(11.5).text_color(t.muted).child(linked
+      ? "Директория связанного Space.\nОткрытие сессий не меняет её."
+      : "Herdr откроет Space с обычным терминалом.\nНовые сессии будут открываться здесь."))
     .when(Boolean(view.error), el => el.child(div().h(32).flex_none().line_height("16px").text_size(11.5).text_color(t.blocked).child(view.error)))
     .child(h_flex().h(34).flex_none().gap(8).justify_end()
       .child(formButton("project-form-cancel", "Отмена", () => closeOverlay(props().overlay)))
-      .child(formButton("project-form-save", p ? "Сохранить" : "Создать проект", cx => saveProjectForm(view, cx), true)));
+      .child(formButton("project-form-save", p ? "Сохранить" : "Создать проект", cx => saveProjectForm(view, cx), true).disabled(view.saving)));
 }

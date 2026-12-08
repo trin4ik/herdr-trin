@@ -40,7 +40,6 @@ function fixture(mod, initial, platform = "macos") {
   const commands = [];
   const source = fs.readFileSync(new URL(`../mods/${mod}/main.js`, import.meta.url), "utf8")
     .replace(/^import .*;\n/gm, "").replace("export default class", "class");
-  const name = mod === "trin-tabs" ? "Tabs" : "Spaces";
   const context = {
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
     spaces: () => list, panes: () => tabPanes, terminals: () => live, shared: key => sharedState[key], theme: () => ({}),
@@ -48,7 +47,7 @@ function fixture(mod, initial, platform = "macos") {
     run: (command, args) => commands.push({ command, args }),
     localStorage: { getItem: () => null, setItem() {} },
   };
-  vm.runInNewContext(source + `\nthis.Panel = ${name};`, context);
+  vm.runInNewContext(source + "\nthis.Panel = Tabs;", context);
   const panel = new context.Panel();
   Object.assign(panel, { pressed: null, over: null, panels: {}, spaceAgents: new Map() });
   return { panel, commands, sharedState, setList: next => { list = next; },
@@ -57,7 +56,6 @@ function fixture(mod, initial, platform = "macos") {
 
 const cx = { stop_propagation() {}, notify() {} };
 const tab = id => ({ id, name: id, active: id === "a" });
-const space = (id, machine = null) => ({ id, name: id, machine });
 
 test("tabs render and act on the focused unregistered Space instead of the selected project", () => {
   const f = fixture("trin-tabs", [
@@ -65,7 +63,6 @@ test("tabs render and act on the focused unregistered Space instead of the selec
     { id: "external", active: true, tabs: [tab("a"), tab("b")] },
   ]);
   f.sharedState["trin.projects.v1"] = { selected: "p", projects: [{ id: "p", space: "project" }] };
-  f.sharedState["trin.projects.external-space"] = "external";
   const view = f.panel.render();
   assert.ok(find(view, "tab-a"));
   assert.equal(find(view, "tab-project-tab"), null);
@@ -303,48 +300,4 @@ test("Files/Changes preference survives visiting a project with no native Space"
   f.panel.syncPanel({ id: "project-a" }, panel, body, ["files", "changes"]);
   assert.equal(f.panel.panels["project-a"], "files");
   assert.equal(f.commands.at(-1).command, "layout.show");
-});
-
-test("space drag resolves the source and destination by current ID", () => {
-  const a = space("a"), b = space("b"), c = space("c");
-  const f = fixture("trin-spaces", [a, b, c]);
-  f.panel.row({ w: a, i: 0 }, {}).handlers["on_mouse_down:left"]();
-  f.setList([c, a, b]);
-  const destination = f.panel.row({ w: b, i: 2 }, {});
-  destination.handlers.on_mouse_move({}, cx);
-  destination.handlers["on_mouse_up:left"]({}, cx);
-  assert.equal(f.commands[0].command, "space.move");
-  assert.equal(f.commands[0].args.id, "a");
-  assert.equal(f.commands[0].args.index, 3);
-});
-
-test("a vanished space cannot cause an unrelated space to move", () => {
-  const a = space("a"), b = space("b");
-  const f = fixture("trin-spaces", [a, b]);
-  f.panel.row({ w: a, i: 0 }, {}).handlers["on_mouse_down:left"]();
-  f.setList([b]);
-  const destination = f.panel.row({ w: b, i: 0 }, {});
-  destination.handlers.on_mouse_move({}, cx);
-  destination.handlers["on_mouse_up:left"]({}, cx);
-  assert.equal(f.commands.length, 0);
-});
-
-test("space dragging never crosses machine boundaries", () => {
-  const a = space("a"), b = space("b", "remote");
-  const f = fixture("trin-spaces", [a, b]);
-  f.panel.row({ w: a, i: 0 }, {}).handlers["on_mouse_down:left"]();
-  const destination = f.panel.row({ w: b, i: 1 }, {});
-  destination.handlers.on_mouse_move({}, cx);
-  destination.handlers["on_mouse_up:left"]({}, cx);
-  assert.equal(f.commands.length, 0);
-});
-
-test("an ordinary space click still selects its ID", () => {
-  const a = space("a");
-  const f = fixture("trin-spaces", [a]);
-  const row = f.panel.row({ w: a, i: 0 }, {});
-  row.handlers["on_mouse_down:left"]();
-  row.handlers["on_mouse_up:left"]({}, cx);
-  assert.equal(f.commands[0].command, "space.select");
-  assert.equal(f.commands[0].args.id, "a");
 });

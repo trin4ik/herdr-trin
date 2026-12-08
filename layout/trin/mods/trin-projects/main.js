@@ -2,14 +2,14 @@
 // headers, avatars and rail. Only identity/lifetime changes; cwd is session data.
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, machines, focused, run, nextCommand, exec, theme, shared, setShared, props, layout, notify, knownAgents, openOverlay, checking } from "herdr";
-import { MARK, adopt, liveSpace, machineReady, projectForSpace, selectedProject, updateProject, moveProject, removeProject, launchArgs, launchLocked } from "./data.js";
-import { read, write, command, overlay } from "./store.js";
+import { spaces, agents, machines, focused, run, nextCommand, theme, props, layout, notify, knownAgents, openOverlay, checking } from "herdr";
+import { MARK, freshID, liveSpace, machineReady, projectForSpace, selectedProject } from "./data.js";
+import { read, write, command, overlay } from "./cache.js";
 import { initSurface, renderSurface, renderStatus } from "./ui.js";
 import { disposeRemoteFolderPicker } from "./remote-picker.js";
-import { nativeActions, nativeSignature } from "./native.js";
 import { ProjectIcons, projectIcon } from "./project-icons.js";
-import { FolderIdentity } from "./folder-identity.js";
+import { herdrCommand, ProjectSync } from "./projects.js";
+import { isCreationTab } from "./reconcile.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -29,16 +29,16 @@ export default class Projects extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     // The always-visible status strip owns actions, not the hideable sidebar.
     // Sidebar and overlays are presentation only, avoiding duplicate consumers.
-    if (surface !== "status") return;
-    if (!checking()) this.folders = new FolderIdentity();
-    this.sync(cx);
+    if (surface !== "status" || checking()) return;
+    this.projects = new ProjectSync(read(), projects => this.publish(projects), cx => this.queueSync(cx));
+    this.queueSync(cx);
     // A single owner processes project actions; overlays/empty blocks never do.
     cx.spawn(async cx => {
       for (;;) {
         const message = await nextCommand();
         if (this.closed) return;
         try { await this.act(message, cx); } catch (e) { if (!this.closed) notify({ title: "Projects", body: String(e.message ?? e), level: "error" }); }
-        if (!this.closed) cx.notify();
+        if (!this.closed) { this.queueSync(cx); cx.notify(); }
       }
     });
   }
@@ -46,211 +46,119 @@ export default class Projects extends View {
   close() {
     this.closed = true;
     this.icons?.close();
-    this.folders?.close();
+    this.updateTask?.cancel();
+    this.projects?.close();
     disposeRemoteFolderPicker(this);
   }
 
-  sync(cx, mirror = true) {
-    let state = read();
-    const sp = spaces(), active = sp.find(s => s.active);
-    let recoveredActive = false;
-    // While space.new is in flight, the new space may be visible before its
-    // acknowledged ID arrives. Do not accidentally import it as another project.
-    if (!this.launching) {
-      if (this.folders && cx) this.folders.refresh(state.projects, sp, machines(), cx);
-      const next = adopt(state, sp,
-        this.folders ? (machine, folder) => this.folders.key(machine, folder) : null,
-        machine => this.folders?.resolving(machine));
-      recoveredActive = next.projects.some(p => p.space === active?.id && !p.pending
-        && state.projects.some(old => old.id === p.id && old.pending));
-      if (next !== state) { write(next); state = next; }
-    }
-    const key = focusedSpace();
-    const p = projectForSpace(state, active?.id);
-    const launching = this.launching && state.projects.find(p => p.id === this.launching);
-    // Herdr shows the first Space even with focus:false, possibly before the
-    // command acknowledges it. Do not treat that as a new project selection.
-    const firstLaunch = launching?.pending && sp.length === 1 && active
-      && !launching.pending.before.includes(active.id) && active.name === launching.pending.name
-      && (active.machine ?? null) === launching.machine;
-    if ((key !== this.nativeFocus && !recoveredActive && !firstLaunch) || (p && this.externalSpace())) {
-      if (p && state.selected !== p.id) { state = { ...state, selected: p.id }; write(state); }
-      this.showExternalSpace(p ? null : active?.id ?? null);
-    }
-    this.nativeFocus = key;
-    this.syncWorkspace(state);
-    this.nativeFocus = focusedSpace();
-    if (mirror) this.syncNative(state, cx);
-    return state;
-  }
-
-  syncNative(state, cx) {
-    if (this.closed || this.mirroring || this.removing || this.launching || this.jobBusy || shared("trin.projects.native-spaces") !== true) return;
-    const signature = nativeSignature(state, spaces(), machines());
-    if (signature === this.mirrorSignature) return;
-    this.mirrorSignature = signature;
-    const action = nativeActions(state, spaces(), machines())[0];
-    if (!action) return;
-    this.mirroring = true;
-    cx.spawn(async cx => {
-      let creating = null;
-      try {
-        // One acknowledged command at a time, then replan from live reactive
-        // data. Never apply a stale batch after a user rename/reorder/delete.
-        if (this.closed) return;
-        let args;
-        if (action.kind === "create") {
-          const p = read().projects.find(p => p.id === action.project);
-          if (!p || p.pending || liveSpace(p, spaces()) || !machineReady(p, machines())) return;
-          creating = p.id;
-          this.launching = p.id;
-          write(updateProject(read(), p.id, { pending: { at: Date.now(), name: p.name, folder: p.folder, before: spaces().map(s => s.id) } }));
-          args = launchArgs(p, { focus: false });
-        } else args = action.kind === "rename" ? { id: action.id, name: action.name } : { id: action.id, index: action.index };
-        const result = await exec("herdr-app", ["do", `space.${action.kind === "create" ? "new" : action.kind}`, JSON.stringify(args)]);
-        const reply = JSON.parse(result.stdout || "{}");
-        if (result.code !== 0 || reply.error) throw new Error(reply.error || result.stderr || "Не удалось синхронизировать Space.");
-        if (this.closed) return;
-        if (creating) {
-          if (typeof reply.space !== "string" || !reply.space) throw new Error("Herdr не подтвердил ID созданного Space.");
-          const p = read().projects.find(p => p.id === creating);
-          if (p) write(updateProject(read(), p.id, { space: reply.space,
-            pending: { ...p.pending, createdSpace: reply.space } }));
-          // Retain the ack until the native snapshot actually contains it:
-          // a delayed document event must never create a second shell.
+  queueSync(cx) {
+    if (!this.projects || this.updateTask || this.closed) return;
+    this.updateTask = cx.timer.after(1, cx => {
+      this.updateTask = null;
+      if (this.closed) return;
+      this.projects.sync(cx);
+      this.syncWorkspace();
+      if (this.reconcileTask) { this.reconcileAgain = true; return; }
+      this.reconcileTask = true;
+      cx.spawn(async task => {
+        try {
+          if (await this.projects.reconcile()) this.reconcileAgain = true;
+        } finally {
+          this.reconcileTask = false;
+          if (this.reconcileAgain) {
+            this.reconcileAgain = false;
+            this.queueSync(task);
+          }
         }
-      } catch (e) {
-        if (!this.closed) {
-          const p = creating && read().projects.find(p => p.id === creating);
-          if (p?.pending) write(updateProject(read(), p.id, { pending: { ...p.pending, failed: true } }));
-          notify({ title: "Projects → Spaces", body: String(e.message ?? e), level: "error" });
-        }
-      } finally {
-        if (creating) this.launching = null;
-        this.mirroring = false;
-        if (!this.closed) { this.sync(cx); cx.notify(); }
-      }
+      });
     });
   }
 
-  showExternalSpace(id) {
-    if ((shared("trin.projects.external-space") ?? null) !== id) setShared("trin.projects.external-space", id);
+  publish(projects) {
+    if (this.closed) return;
+    const state = read();
+    const active = focusedSpace();
+    const newlyLinked = !projectForSpace(state, active) && projects.find(p => p.space && p.space === active);
+    const selected = projects.find(p => p.id === this.requested)?.id
+      ?? (newlyLinked && (!state.selected || state.projects.find(p => p.id === state.selected)?.space)
+        ? newlyLinked.id : null)
+      ?? projects.find(p => p.id === state.selected)?.id
+      ?? projects.find(p => p.space && p.space === active)?.id ?? projects[0]?.id ?? null;
+    write({ version: 1, projects, selected });
+    if (selected && selected === this.requested) this.select(selected);
   }
 
-  externalSpace() {
-    const id = shared("trin.projects.external-space");
-    return spaces().find(s => s.active && s.id === id);
-  }
-
-  syncWorkspace(state) {
-    const p = selectedProject(state), s = liveSpace(p, spaces());
-    const external = this.externalSpace();
-    // On startup/recovery the registry may select B while native focus is A.
-    // {tab:"active"} must show the same Space as project Tabs and panel context.
-    if (!external && s && !s.active && machineReady(p, machines())) run("space.select", { id: s.id });
+  syncWorkspace() {
+    let state = read();
+    const sp = spaces(), active = sp.find(s => s.active), linked = projectForSpace(state, active?.id);
+    if (linked && this.nativeFocus && this.nativeFocus !== active.id) {
+      state = { ...state, selected: linked.id };
+      write(state);
+    }
+    const selected = selectedProject(state), s = liveSpace(selected, sp);
+    const unregistered = active && !linked;
+    if (!unregistered && s && !s.active) run("space.select", { id: s.id });
+    this.nativeFocus = focusedSpace();
     const workspace = find(layout(), "project-workspace");
-    const child = s || external ? "main" : "project-empty";
+    const child = s || unregistered ? "main" : "project-empty";
     if (workspace && workspace.active !== child) run("layout.select", { stack: "project-workspace", child });
     const panel = find(layout(), "panel");
-    if (!s && !external && panel && !panel.hidden) run("layout.hide", { id: "panel" });
+    if (child === "project-empty" && panel && !panel.hidden) run("layout.hide", { id: "panel" });
   }
 
   select(id) {
     const state = read(), p = state.projects.find(p => p.id === id);
+    this.requested = p ? null : id;
     if (!p) return;
-    this.showExternalSpace(null);
     write({ ...state, selected: id });
     const s = liveSpace(p, spaces());
     if (s) run("space.select", { id: s.id });
     this.nativeFocus = focusedSpace();
-    this.syncWorkspace(read());
+    this.syncWorkspace();
   }
 
   async newTab(id, extra = { argv: ["opencode", "--auto"] }) {
     if (this.closed) return;
-    let state = read();
+    const state = read(), all = spaces(), active = all.find(s => s.active);
+    const unregistered = !id && active && !projectForSpace(state, active.id);
     const p = state.projects.find(p => p.id === (id ?? state.selected));
-    if (!p) { overlay("form"); return; }
-    if (!machineReady(p, machines())) throw new Error(`${p.machine ?? "This computer"}: дождитесь подключения машины.`);
-    const args = launchArgs(p, { ...extra, ...(extra.name ? { tab: extra.name } : {}) });
-    const s = liveSpace(p, spaces());
-    if (s) {
-      this.select(p.id);
-      await this.appendTab(s.id, p.folder, extra);
-      return;
-    }
-    if (launchLocked(p)) throw new Error("Предыдущий запуск ещё завершается. Попробуйте через несколько секунд.");
-    if (this.launching) throw new Error("Создание сессии уже выполняется.");
-    this.select(p.id);
-    this.launching = p.id;
-    write(updateProject(read(), p.id, { pending: { at: Date.now(), name: p.name, folder: p.folder, before: spaces().map(s => s.id) } }));
-    try {
-      // run() has no result. The supported CLI provides the actual created IDs
-      // (and startup errors), avoiding ID guessing, polling and dummy terminals.
-      const r = await exec("herdr-app", ["do", "space.new", JSON.stringify({ ...args, focus: false })]);
-      const result = JSON.parse(r.stdout || "{}");
-      if (r.code !== 0 || result.error || typeof result.space !== "string") throw new Error(result.error || r.stderr || "Не удалось создать сессию.");
-      if (this.closed) return;
-      state = read();
-      const current = state.projects.find(k => k.id === p.id);
-      if (!current) throw new Error("Проект удалён во время запуска; созданный Space оставлен доступным.");
-      const space = result.space;
-      const published = liveSpace({ ...current, space }, spaces());
-      write(updateProject(state, p.id, { space, pending: published ? null : { ...current.pending, createdSpace: space } }));
-      // A user can select another project while CLI startup is pending.
-      if (!this.externalSpace()) this.select(read().selected);
-    } catch (e) {
-      // A CLI failure/timeout does not prove that native creation failed.
-      // Keep the request for late recovery; a deliberate retry rechecks a ready
-      // machine's current layout in act()/newTab before replacing the request.
-      if (!this.closed) {
-        const pending = read().projects.find(k => k.id === p.id)?.pending;
-        if (pending) write(updateProject(read(), p.id, { pending: { ...pending, failed: true } }));
-      }
-      throw e;
-    } finally { this.launching = null; }
-  }
-
-  async appendTab(space, folder, extra) {
-    // Append only the acknowledged new tab. Herdr clamps an oversized index.
-    const created = await exec("herdr-app", ["do", "tab.new", JSON.stringify({ ...extra, space, folder })]);
-    const result = JSON.parse(created.stdout || "{}");
-    if (created.code !== 0 || result.error || typeof result.tab !== "string" || !result.tab) throw new Error(result.error || created.stderr || "Не удалось создать вкладку.");
-    if (this.closed) return;
-    const moved = await exec("herdr-app", ["do", "tab.move", JSON.stringify({ id: result.tab, index: 2147483647 })]);
-    if (moved.code !== 0) throw new Error("Вкладка создана, но не перемещена в конец списка.");
+    const s = unregistered ? active : liveSpace(p, all);
+    if (!s) throw Error("Дождитесь появления Space проекта.");
+    if (!machineReady(s, machines())) throw Error(`${s.machine ?? "This computer"}: дождитесь подключения машины.`);
+    if (!unregistered) this.select(p.id);
+    const folder = unregistered ? s.folder : p.folder;
+    const result = await herdrCommand("tab.new", { ...extra, space: s.id, ...(folder ? { folder } : {}) });
+    if (typeof result.tab !== "string" || !result.tab) throw Error("Herdr не вернул ID новой вкладки.");
+    if (!this.closed) await herdrCommand("tab.move", { id: result.tab, index: 2147483647 });
   }
 
   startLaunch(id, agentKey, cx) {
     if (this.closed) return;
-    const external = id == null ? this.externalSpace() : null;
     const state = read(), p = state.projects.find(p => p.id === (id ?? state.selected));
-    if (!p && !external) { overlay("form"); return; }
+    const active = spaces().find(s => s.active);
+    const unregistered = !id && active && !projectForSpace(state, active.id);
+    if (!p && !unregistered) { overlay("form"); return; }
     if (this.jobBusy) throw new Error("Предыдущая сессия ещё запускается. Дождитесь результата.");
-    const intended = p?.id;
-    if (!external) this.select(intended);
+    const intended = unregistered ? null : p.id;
+    if (intended) this.select(intended);
     this.jobBusy = true;
     cx.spawn(async cx => {
       try {
         let extra = agentKey === "shell" ? {} : { argv: ["opencode", "--auto"] };
-        if (external) {
-          if (!this.closed && this.externalSpace()?.id === external.id) await this.appendTab(external.id, external.folder, extra);
-          return;
-        }
         if (agentKey && agentKey !== "shell") {
           if (!machineReady(p, machines())) throw new Error("Машина недоступна.");
           const list = await knownAgents({ on: p.machine });
-          if (this.closed || read().selected !== intended || this.externalSpace()) return;
+          if (this.closed || read().selected !== intended) return;
           const agent = list.find(a => a.key === agentKey && a.installed);
           if (!agent) throw new Error("Агент больше не установлен на этой машине.");
           extra = { argv: agent.run, name: agent.name };
         }
-        if (this.closed || !read().projects.some(p => p.id === intended)) return;
+        if (this.closed || (intended && !read().projects.some(p => p.id === intended))) return;
         await this.newTab(intended, extra);
       } catch (e) { if (!this.closed) notify({ title: "Projects", body: String(e.message ?? e), level: "error" }); }
       finally {
         this.jobBusy = false;
-        if (!this.closed) { this.sync(cx); cx.notify(); }
+        if (!this.closed) cx.notify();
       }
     });
   }
@@ -258,13 +166,8 @@ export default class Projects extends View {
   async act(message, cx) {
     const separator = message.indexOf("--"), action = separator < 0 ? message : message.slice(0, separator);
     const id = separator < 0 ? null : decodeURIComponent(message.slice(separator + 2));
-    const state = this.sync(cx, false);
+    const state = read();
     if (action === "select") this.select(id);
-    else if (action === "enable-native-spaces" || action === "disable-native-spaces") {
-      setShared("trin.projects.native-spaces", action === "enable-native-spaces");
-      this.mirrorSignature = null;
-    }
-    else if (action === "sync-native-spaces") this.mirrorSignature = null;
     else if (action === "new-tab") this.startLaunch(id, null, cx);
     else if (action === "new-terminal") this.startLaunch(id, "shell", cx);
     else if (action === "new") overlay("form");
@@ -274,19 +177,17 @@ export default class Projects extends View {
       overlay("form", { machine, browse: true });
     }
     else if (action === "picker") overlay("picker");
-    else if (action === "diagnostics") setShared("trin.projects.diagnostics", { machines: machines(), selected: state.selected, launching: this.launching ?? null, busy: this.jobBusy ?? false, surface: props()?.surface });
     else if (action === "edit") { const p = selectedProject(state); if (p) overlay("form", { project: p.id }); }
     else if (action === "agent-next" || action === "agent-prev") {
       run(action === "agent-next" ? "agent.next" : "agent.prev");
       const p = projectForSpace(read(), focused()?.space);
       if (p) this.select(p.id);
     } else if (action === "tab-index" || action === "tab-next" || action === "tab-prev" || action === "close-tab" || action === "close-pane" || action === "split-right" || action === "split-down" || action === "zoom" || action === "rename-tab" || action === "pane-go" || action === "pane-swap") {
-      const p = selectedProject(state), external = this.externalSpace();
-      const s = external ?? liveSpace(p, spaces());
+      const p = selectedProject(state), all = spaces(), active = all.find(s => s.active);
+      const s = active && !projectForSpace(state, active.id) ? active : liveSpace(p, all);
       // An empty project leaves the native focus behind in another Space.
       // Never let ordinary shortcuts close/split that unrelated terminal.
-      if (!s || !machineReady(external ?? p, machines())) return;
-      if (!external) this.select(p.id);
+      if (!s?.active || !machineReady(s, machines())) return;
       if (action === "tab-index") run("tab.select", { index: Number(id) });
       else if (action === "tab-next" || action === "tab-prev") run(action === "tab-next" ? "tab.next" : "tab.prev");
       else if (action === "close-tab") run("tab.close", { id: s.tabs.find(t => t.active)?.id });
@@ -303,22 +204,23 @@ export default class Projects extends View {
       const list = this.ordered(state), at = list.findIndex(p => p.id === state.selected);
       const p = action === "index" ? list[Number(id) - 1] : list[(at + (action === "next" ? 1 : -1) + list.length) % list.length];
       if (p) this.select(p.id);
-    } else if (action === "confirm-remove" || action === "remove" || action === "remove-native") {
+    } else if (action === "confirm-remove") {
       const p = state.projects.find(p => p.id === id);
       if (!p) return;
-      if (action === "confirm-remove") {
-        // Confirmation delegates back to this owner and rechecks live state.
-        openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 210, props: { title: `Удалить проект «${p.name}»?`,
-          detail: "Удаляется только запись из списка проектов. Сессии продолжат работать; директория и файлы останутся на машине.",
-          command: { name: `trin-projects.remove--${encodeURIComponent(id)}` } } });
-      } else {
-        this.removing = id;
-        try {
-          if (!this.closed) { write(removeProject(read(), id)); this.select(read().selected); }
-        } finally { this.removing = null; }
-      }
+      const token = freshID();
+      this.confirmation = { id, token };
+      openOverlay({ mod: "confirm", kind: "dialog", width: 440, height: 210, props: { title: `Удалить проект «${p.name}»?`,
+        detail: "Проект будет удалён, его Space и запущенные в нём сессии закроются. Директория и файлы останутся на машине.",
+        command: { name: `trin-projects.remove--${encodeURIComponent(token)}` } } });
+    } else if (action === "remove" && id && this.confirmation?.token === id) {
+      const p = state.projects.find(p => p.id === this.confirmation.id);
+      this.confirmation = null;
+      if (p) await this.projects.remove(p);
+    } else if (action === "move") {
+      const [from, to, after] = JSON.parse(id);
+      const p = state.projects.find(p => p.id === from);
+      if (p) await this.projects.move(p, to, after);
     }
-    this.sync(cx);
   }
 
   ordered(state) {
@@ -352,8 +254,8 @@ export default class Projects extends View {
       cx.stop_propagation();
       const from = this.pressed, over = this.over, moved = this.projectDragging, after = this.dropAfter;
       this.cancelProjectDrag(cx);
-      if (!moved && from === p.id) this.select(p.id);
-      else if (moved && over === p.id) write(moveProject(read(), from, p.id, after));
+      if (!moved && from === p.id) command("select", p.id);
+      else if (moved && over === p.id) command("move", JSON.stringify([from, p.id, after]));
     }).on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.cancelProjectDrag(cx); overlay("menu", { project: p.id }); });
   }
 
@@ -368,7 +270,7 @@ export default class Projects extends View {
     const list = agents().filter(a => a.space === s?.id), rank = { blocked: 4, done: 3, working: 2, idle: 1 };
     const status = list.reduce((best, a) => (rank[a.status] ?? 0) > (rank[best] ?? 0) ? a.status : best, null);
     const working = list.some(a => a.status === "working");
-    const title = `${p.name}\n${p.machine ?? "This computer"}\n${p.folder}\n${!available ? "Машина недоступна / подключается" : `${s?.tabs?.length ?? 0} сессий`}${p.pending ? "\nРезультат предыдущего запуска ещё не подтверждён" : ""}\nПеретащите выше/ниже в пределах машины`;
+    const title = `${p.name}\n${p.machine ?? "This computer"}\n${p.folder}\n${!available ? "Машина недоступна / подключается" : `${s?.tabs?.length ?? 0} сессий`}\nПеретащите выше/ниже в пределах машины`;
     const icon = projectIcon(p);
     const avatar = size => h_flex().size(size).flex_none().rounded(5).overflow_hidden().items_center().justify_center()
       .when(Boolean(icon), el => el.child(image(icon).size_full()))
@@ -389,13 +291,18 @@ export default class Projects extends View {
       .when(working, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .child(div().flex_none().min_w(18).h(18).px(5).rounded(5).bg(status && status !== "idle" ? t[status] + "26" : t.raised)
         .text_size(10.5).text_color(!available ? t.dim : t[status] ?? t.muted).flex().items_center().justify_center()
-        .child(p.pending ? launchLocked(p) ? "…" : "?" : !available ? "·" : String(s?.tabs?.length ?? 0)));
+        .child(!available ? "·" : String(s?.tabs?.length ?? 0)));
   }
 
   render(cx) {
     if (props()?.surface === "status") {
-      try { this.sync(cx); return renderStatus(); }
-      catch (e) { return div().p(4).text_color(theme().blocked).child(String(e.message ?? e)); }
+      const topology = JSON.stringify([machines(), spaces().map(s => [s.id, s.name, s.named, s.folder, s.active,
+        s.tabs.filter(tab => isCreationTab(tab.name)).map(tab => tab.id)]), focusedSpace()]);
+      if (topology !== this.topology) {
+        this.topology = topology;
+        this.queueSync(cx);
+      }
+      return renderStatus();
     }
     if (props()?.surface) return renderSurface(this, cx);
     const t = theme(), collapsed = narrow();

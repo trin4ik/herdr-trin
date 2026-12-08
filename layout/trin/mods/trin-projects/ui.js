@@ -2,9 +2,8 @@
 // Projects keep their name/root; empty and offline are visible, not hidden sessions.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, theme, knownAgents, run, agents, window, keys, shared } from "herdr";
-import { launchLocked } from "./data.js";
-import { read, write, current, live, ready, command, overlay, target } from "./store.js";
+import { props, closeOverlay, theme, knownAgents, run, agents, window, keys } from "herdr";
+import { read, current, live, ready, command, overlay, target } from "./cache.js";
 import { initProjectForm, renderProjectForm } from "./form.js";
 
 const button = (id, text, action, enabled = true) => div().id(id).h(32).px(12).flex_none().flex().items_center().rounded(6)
@@ -68,8 +67,8 @@ export function renderSurface(view, cx) {
       .child(div().text_size(18).font_semibold().max_w("100%").truncate().child(p?.name ?? "Projects"))
       .child(div().text_size(12).text_color(t.muted).max_w("100%").truncate().tooltip(p?.folder ?? "").child(p?.folder ?? "Добавьте проект, чтобы начать работу"))
       .child(div().text_size(12).text_color(t.muted).child(!p ? "" : !available ? `${p.machine ?? "This computer"}: машина недоступна или подключается`
-        : p.pending ? launchLocked(p) ? "Ожидаем подтверждение запуска…" : "Результат запуска неизвестен. Повторная попытка проверит состояние машины." : "В этом проекте пока нет сессий"))
-      .child(button("project-start", launchLocked(p) ? "Запуск…" : p ? "Новая сессия" : "Добавить проект", () => p ? command("new-tab") : overlay("form"), !p || available && !launchLocked(p)))
+        : "Ожидаем Space с обычным терминалом…"))
+      .child(button("project-start", p ? "Новая сессия" : "Добавить проект", () => p ? command("new-tab") : overlay("form"), !p || available && Boolean(live(p))))
       .when(Boolean(p), el => el.child(button("project-edit-empty", "Настройки проекта", () => overlay("form", { project: p.id }))));
   }
   const root = v_flex().id(`projects-${surface}`).track_focus(view.handle).w_full().min_h(0).p(18).gap(12).bg(t.popover).text_color(t.foreground).text_size(12.8)
@@ -111,12 +110,12 @@ export function renderSurface(view, cx) {
     return button(id, text, choose, enabled).w_full().when(i === view.at, el => el.bg(t.selected));
   };
   return root.p(5).gap(3)
-    .child(item("project-menu-new", "Новая сессия · OpenCode", () => command("new-tab", p.id), available && !launchLocked(p)))
-    .child(item("project-menu-agents", "Другой агент / терминал…", () => overlay("agents", { project: p.id }), available && !launchLocked(p)))
+    .child(item("project-menu-new", "Новая сессия · OpenCode", () => command("new-tab", p.id), available && Boolean(s)))
+    .child(item("project-menu-agents", "Другой агент / терминал…", () => overlay("agents", { project: p.id }), available && Boolean(s)))
     .child(item("project-menu-edit", "Настройки проекта…", () => overlay("form", { project: p.id })))
     .child(item("project-menu-close", "Закрыть все сессии…", () => run("space.close", { id: s.id }), available && Boolean(s)))
     .child(div().h(1).my(4).bg(t.border))
     .child(item("project-menu-remove", "Удалить из проектов…",
-      () => command("confirm-remove", p.id)))
+      () => command("confirm-remove", p.id), available))
     .child(div().px(10).text_size(11).text_color(t.muted).child(s ? "Закрытие сессий сохраняет проект" : !available ? "Проект сохранён · машина недоступна" : "Нет сессий"));
 }

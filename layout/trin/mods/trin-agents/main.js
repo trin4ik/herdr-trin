@@ -38,9 +38,7 @@ function toggleSidebar() {
 function selectProject(space) {
   const state = projectState();
   const project = state?.projects?.find(p => p.space === space);
-  if (project && state.selected !== project.id) setShared("trin.projects.v1", { ...state, selected: project.id });
-  const external = project ? null : space;
-  if (shared("trin.projects.external-space") !== external) setShared("trin.projects.external-space", external);
+  if (project && state.selected !== project.id) run(`trin-projects.select--${encodeURIComponent(project.id)}`);
 }
 
 export default class Agents extends View {

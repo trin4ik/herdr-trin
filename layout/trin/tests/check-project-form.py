@@ -12,8 +12,9 @@ tests = pathlib.Path(__file__).resolve().parent
 mod = tests.parent / "mods/trin-projects"
 with tempfile.TemporaryDirectory(prefix="projects-native-form-check-", dir=args.temp_root) as folder:
     package = pathlib.Path(folder)
-    for filename in ["form.js", "data.js", "store.js", "remote-picker.js", "remote-directory.js", "remote-directory.py", "folder-browser.js"]:
-        (package / filename).write_text((mod / filename).read_text())
+    for source in mod.glob("*"):
+        if source.suffix in {".js", ".py"}:
+            (package / source.name).write_text(source.read_text())
     template = (tests / "native-form/main.js").read_text()
     for setup in ["", " this.machineOpen = true;", " this.machine = 'remote-check';", " this.fieldErrors = {name:'Введите название.',folder:'Выберите директорию.'};"]:
         (package / "main.js").write_text(template.replace("initProjectForm(this, cx);", "initProjectForm(this, cx);" + setup))

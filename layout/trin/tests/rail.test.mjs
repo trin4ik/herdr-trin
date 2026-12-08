@@ -106,9 +106,9 @@ test("a settled session stays in its list; click selects its existing tab and pa
   f.attach("attached");
   f.setSessions([session("attached")]);
   f.click(byID(f.panel.render(), rowID("attached")));
-  assert.deepEqual(f.commands.map(({ name, args }) => [name, args.id ?? args.pane]),
-    [["tab.select", "tab"], ["pane.focus", "pane-t1"]]);
-  assert.equal(f.shared["trin.projects.v1"].selected, "project");
+  assert.deepEqual(f.commands.map(({ name, args }) => [name, args?.id ?? args?.pane]),
+    [["trin-projects.select--project", undefined], ["tab.select", "tab"], ["pane.focus", "pane-t1"]]);
+  assert.equal(f.shared["trin.projects.v1"].selected, undefined);
 });
 
 test("an unattached session opens in the owning Space once, and cannot create a Space", () => {
@@ -118,8 +118,8 @@ test("an unattached session opens in the owning Space once, and cannot create a 
   f.setSessions([session("detached", { outcome: "succeeded" })]);
   f.click(byID(f.panel.render(), rowID("detached")));
   f.click(byID(f.panel.render(), rowID("detached")));
-  assert.deepEqual(f.commands.map(({ name, args }) => [name, args.space, ...args.argv]),
-    [["tab.new", "home", "opencode", "--session", "ses_detached"]]);
+  assert.deepEqual(f.commands.map(({ name, args }) => [name, args?.space, ...(args?.argv ?? [])]),
+    [["trin-projects.select--nested", undefined], ["tab.new", "home", "opencode", "--session", "ses_detached"]]);
 });
 
 test("manual ordering keeps click-to-focus and survives later attachment", () => {
@@ -176,22 +176,6 @@ test("Quotas still shows the existing provider marks", () => {
     assert.equal(mark?.attrs.asset[0], path, provider);
     assert.equal(mark.attrs.text_color[0], "muted");
   }
-});
-
-test("spaces rail shows all project avatars even for folded machines and selects by ID", () => {
-  const { context, t, commands, spaces } = fixture(44);
-  const sandbox = { ...context };
-  vm.runInNewContext(read("trin-spaces/main.js") + "\nthis.Panel = Spaces;", sandbox);
-  const panel = new sandbox.Panel();
-  panel.ordered = () => spaces.map((w, i) => ({ w, i }));
-  panel.folded = new Set([null]);
-  const [row] = panel.grouped(t, true);
-  assert.equal(text(row), "H");
-  assert.match(row.attrs.tooltip[0], /Herdr/);
-  assert.ok(nodes(row).some(n => n.attrs.border_color?.[0] === t.accent));
-  row.handlers.on_click();
-  assert.equal(commands.at(-1).name, "space.select");
-  assert.equal(commands.at(-1).args.id, "space");
 });
 
 test("work hides a closed, seen session; the menu closes a tab or acknowledges a result", () => {

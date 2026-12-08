@@ -38,9 +38,9 @@ export default class Tabs extends View {
 
   workspaceSpace(list, state) {
     if (!state) return list.find(s => s.active);
-    const external = shared("trin.projects.external-space");
     const selected = state.projects?.find(p => p.id === state.selected);
-    return list.find(s => s.active && s.id === external) ?? list.find(s => s.id === selected?.space);
+    return list.find(s => s.active && !state.projects?.some(p => p.space === s.id))
+      ?? list.find(s => s.id === selected?.space);
   }
 
   navigate(command) {
