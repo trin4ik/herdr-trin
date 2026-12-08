@@ -4,6 +4,12 @@ export const sessionAddress = (machine, provider, id) =>
   `${provider}-session:${encodeURIComponent(machine ?? "")}/${encodeURIComponent(id)}`;
 const basename = name => (name ?? "").split(/[\\/]/).at(-1);
 
+function tokenCount(value) {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return undefined;
+  const count = Number(value);
+  return Number.isSafeInteger(count) ? count : undefined;
+}
+
 export function terminalBinding(terminal) {
   if (terminal.state !== "live") return null;
   const argv = terminal.foreground?.argv ?? [];
@@ -18,7 +24,9 @@ export function terminalBinding(terminal) {
   const model = terminal.labels?.[provider.modelLabel];
   const proof = label == null ? null : { label: provider.label, program: JSON.stringify([...foreground, ...reports]) };
   return { provider: provider.id, sessionID, labeled: label != null, proof,
-    model: typeof model === "string" ? model.slice(0, 128) : null };
+    model: typeof model === "string" ? model.slice(0, 128) : null,
+    contextTokens: proof && provider.contextLabel ? tokenCount(terminal.labels?.[provider.contextLabel]) : undefined,
+    contextLimit: proof && provider.contextLimitLabel ? tokenCount(terminal.labels?.[provider.contextLimitLabel]) : undefined };
 }
 
 export function bindTerminals(terminals, panes, spaces, focused) {

@@ -52,30 +52,30 @@ export function modelDescription(meta) {
     + (meta.stale ? "\nПоследняя известная модель; обновление недоступно" : "");
 }
 
-export function sessionDetails(t, row, provider, tool, elapsed) {
-  const { id: address, metrics } = row;
-  if (tool) return h_flex().id(`agent-${address}-model`).h(LINE_HEIGHT).min_w(0).gap(MODEL_GAP)
-    .items_center().text_size(12).text_color(t.muted).tooltip(tool)
-    .child(h_flex().size(LINE_HEIGHT).flex_none().items_center().justify_center()
-      .child(svg(provider.logo).size(12).text_color(t.muted)))
-    .child(div().min_w(0).truncate().child(tool));
+export function sessionDetails(t, row, provider, elapsed) {
+  const { id: address, metrics, notify } = row;
   const { meta, activity } = metrics ?? {};
-  const model = meta?.modelID;
-  const modelTitle = modelDescription(meta) ?? "Model data unavailable";
-  const timingTitle = "Accumulated session work time; runs continuously while status is Working"
-    + (!meta?.durationReady ? "\nHistorical assistant-step total is still loading; showing locally observed work" : "");
+  const name = row.model?.name ?? modelLabel(meta?.modelID);
+  const variant = row.model?.variant ?? meta?.variant;
+  const modelTitle = row.model?.description ?? modelDescription(meta) ?? "Model data unavailable";
+  const timingTitle = meta?.durationMode === "turn" ? "Current or last turn duration"
+    : "Accumulated session work time; runs continuously while status is Working"
+      + (!meta?.durationReady ? "\nHistorical assistant-step total is still loading; showing locally observed work" : "");
   return h_flex().h(LINE_HEIGHT).min_w(0).gap(6).items_center().text_size(12).text_color(t.muted)
     .child(h_flex().id(`agent-${address}-model`).flex_1().min_w(0).gap(MODEL_GAP).items_center().tooltip(modelTitle)
       // Keep the old mark's column so the model stays aligned with the title.
-      .child(div().w(LINE_HEIGHT).h(LINE_HEIGHT).flex_none())
+      .child(div().w(LINE_HEIGHT).h(LINE_HEIGHT).flex_none()
+        .when(Boolean(provider.logo), el => el.flex().items_center().justify_center()
+          .child(svg(provider.logo).size(12).text_color(t.muted))))
       .child(h_flex().flex_1().min_w(0).overflow_hidden().gap(3).items_center()
         // Preserve the model's natural width first, capped by the available
         // column so it can still ellipsize after effort has yielded its space.
-        .child(div().flex_none().max_w("100%").truncate().child(modelLabel(model)))
-        .when(Boolean(meta?.variant), el => el.child(div().min_w(0).flex_shrink(1).overflow_hidden().whitespace_nowrap().text_color(t.ansi3).child(`@${meta.variant}`)))))
-    .when(Boolean(activity), el => el.child(activityBadges(t, activity, address)))
-    .child(div().id(`agent-${address}-context`).flex_none().text_color(t.ansi4).tooltip(contextTooltip(meta))
-      .child(formatTokens(meta?.contextTokens)))
-    .child(div().id(`agent-${address}-time`).flex_none().font_family("JetBrains Mono").text_color(t.muted).tooltip(timingTitle)
-      .child(elapsed == null ? "…" : formatActiveTime(elapsed)));
+        .child(div().flex_none().max_w("100%").truncate().child(name))
+        .when(Boolean(variant), el => el.child(div().min_w(0).flex_shrink(1).overflow_hidden().whitespace_nowrap().text_color(t.ansi3).child(`@${variant}`)))))
+    .when(notify && Boolean(activity), el => el.child(activityBadges(t, activity, address)))
+    .when(notify && provider.metrics, el => el
+      .child(div().id(`agent-${address}-context`).flex_none().text_color(t.ansi4).tooltip(contextTooltip(meta))
+        .child(formatTokens(meta?.contextTokens)))
+      .child(div().id(`agent-${address}-time`).flex_none().font_family("JetBrains Mono").text_color(t.muted).tooltip(timingTitle)
+        .child(elapsed == null ? "…" : formatActiveTime(elapsed))));
 }

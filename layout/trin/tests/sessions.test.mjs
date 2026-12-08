@@ -44,10 +44,12 @@ test("Antigravity is registered, binds only a live agy terminal and opens with a
   assert.deepEqual(providers.map(p => p.id), [opencode, "antigravity"]);
   const agy = providerFor("antigravity");
   const t = { state: "live", foreground: { name: "agy" },
-    labels: { "agy.conversation": agyID, "agy.model": "gemini-fixture" } };
+    labels: { "agy.conversation": agyID, "agy.model": "gemini-fixture", "agy.context": "0", "agy.context_size": "-1" } };
   const binding = terminalBinding(t);
   assert.deepEqual(bindingIdentity(t), ["antigravity", agyID, true]);
   assert.equal(binding.model, "gemini-fixture");
+  assert.equal(binding.contextTokens, 0);
+  assert.equal(binding.contextLimit, undefined);
   assert.equal(terminalBinding({ ...t, foreground: { name: "bash" } }), null);
   assert.equal(terminalBinding({ ...t, labels: {} }), null);
   assert.notEqual(sessionAddress(null, agy.id, agyID), sessionAddress(null, opencode, agyID));
@@ -55,6 +57,24 @@ test("Antigravity is registered, binds only a live agy terminal and opens with a
   assert.deepEqual(openingArgv(agy, agyID, { antigravity: ["agy", "--conversation", "{id}"] }),
     ["agy", "--conversation", agyID]);
   assert.equal(openingArgv(agy, "bad"), null);
+});
+
+test("Antigravity model labels use short names and a trailing effort", () => {
+  const { model } = providerFor("antigravity");
+  for (const [label, name, variant] of [
+    ["gemini-4-neon-high", "Neon", "high"],
+    ["gemini-4-hydrogen-medium", "Hydrogen", "medium"],
+    ["4 Neon High", "Neon", "high"],
+    ["4 Hydrogen Max", "Hydrogen", "max"],
+    ["claude-opus-5-5-thinking", "Opus", undefined],
+    ["Claude Opus 5.5", "Opus", undefined],
+    ["Claude Opus 5.5 XHigh", "Opus", "xhigh"],
+    ["gpt-6.1-sol-low", "GPT", "low"],
+    ["experimental-model", "experimental-model", undefined],
+  ]) {
+    assert.deepEqual(model(label), { name, variant, description: label });
+  }
+  assert.equal(model(""), null);
 });
 
 test("session identity is machine-scoped; focused, active tab, and first binding win in that order", () => {

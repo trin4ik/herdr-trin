@@ -24,7 +24,9 @@ COLUMNS = """conversation_id, title, preview, last_modified_time, workspace_uris
 def read_db(db, sid=None):
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row
-        query = f"SELECT {COLUMNS} FROM conversation_summaries"
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversation_summaries)")}
+        started = "last_user_input_time" if "last_user_input_time" in columns else "NULL AS last_user_input_time"
+        query = f"SELECT {COLUMNS}, {started} FROM conversation_summaries"
         if sid is not None:
             return conn.execute(query + " WHERE conversation_id = ?", (sid,)).fetchone()
         return conn.execute(query + " ORDER BY last_modified_time DESC, conversation_id").fetchall()
@@ -155,7 +157,7 @@ def snapshot(db, path, folders):
     baseline(path)
     marks = read_marks(path)
     since = marks.get(SINCE, 0) if isinstance(marks.get(SINCE), int) else 0
-    rows = []
+    now, rows = clock_ms(), []
     for row in read_db(db):
         sid = row["conversation_id"]
         if not isinstance(sid, str) or not ID.fullmatch(sid):
@@ -164,11 +166,17 @@ def snapshot(db, path, folders):
         running = busy(row)
         idle = row["status"] == IDLE and not running
         updated = stamp_ms(row["last_modified_time"])
+        started = stamp_ms(row["last_user_input_time"])
+        end = now if running else updated if idle else 0
+        duration = max(0, end - started) if started and end else None
         rows.append({
             "id": sid, "title": short(row["title"]) or short(row["preview"]) or "Antigravity",
             "folder": folder(row["workspace_uris"]), "parentID": parent(row), "archived": False,
             "running": running, "unread": idle and updated > max(item.get("viewed", 0), since),
             "closed": item.get("closed"), "outcome": "succeeded" if idle else None, "updated": updated,
+            "metrics": {"meta": {"durationMode": "turn", "durationStartedAt": started or None,
+                                 "durationRunning": running, "durationReady": duration is not None,
+                                 "durationMs": duration}},
         })
     paths = {}
     for value in {r["folder"] for r in rows}.union(f for f in folders[:256] if isinstance(f, str)):

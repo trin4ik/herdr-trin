@@ -182,7 +182,7 @@ export default class Agents extends View {
   syncClock(now, cx) {
     this.clock.sync(this.notifying ?? [], now);
     const ticking = window()?.visible !== false && !narrow()
-      && this.rows.some(row => row.notify && row.status === "working");
+      && this.rows.some(row => this.clock.ticking(row.id));
     if (ticking && !this.clockTask) {
       this.clockTask = cx.timer.after(1000, cx => {
         this.clockTask = null;
@@ -388,9 +388,8 @@ export default class Agents extends View {
     const active = Boolean(row.terminal?.focused);
     const ready = notify && status === "done";
     const provider = providerFor(row.provider);
-    const tool = provider?.logo ? [provider.name, row.model].filter(Boolean).join(" · ") : null;
-    const model = tool ?? (notify ? modelDescription(row.metrics?.meta) : null);
-    const details = tool || (notify && provider?.metrics);
+    const model = row.model?.description ?? (notify ? modelDescription(row.metrics?.meta) : null);
+    const details = Boolean(provider?.logo || (notify && provider?.metrics));
     const description = [title, project?.name ?? "Без проекта", STATUS_LABELS[status], model].filter(Boolean).join("\n");
     if (collapsed) {
       return h_flex().id(`ag-${row.id}`).h(36).w_full().flex_none().items_center().justify_center().tooltip(description)
@@ -411,7 +410,7 @@ export default class Agents extends View {
         .child(div().h(18).line_height("18px").flex_1().min_w(0).truncate()
           .text_color(status === "idle" && !active ? t.muted : t.foreground).tooltip(description).child(title))
         .child(statusIndicator(t, status, notify)))
-      .when(details, el => el.child(sessionDetails(t, row, provider, tool, this.clock.value(row.id))));
+      .when(details, el => el.child(sessionDetails(t, row, provider, this.clock.value(row.id))));
   }
 
   renderMenu(t) {

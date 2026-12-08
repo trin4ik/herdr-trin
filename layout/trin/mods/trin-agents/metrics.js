@@ -39,7 +39,18 @@ export class WorkingClock {
       }
       if (state.working) state.totalMs += Math.max(0, now - state.at);
       state.at = now;
-      state.working = row.status === "working";
+      state.working = meta?.durationRunning ?? (row.status === "working");
+      // Turn-based durations start over at the next prompt. Seed from the
+      // server's elapsed time so a clock difference between machines is harmless.
+      if (meta?.durationMode === "turn") {
+        if (state.turnStartedAt !== meta.durationStartedAt || (!state.seeded && meta.durationReady)
+          || !state.working) {
+          state.turnStartedAt = meta.durationStartedAt;
+          state.totalMs = meta.durationMs ?? 0;
+          state.seeded = meta.durationReady;
+        }
+        continue;
+      }
       if (!state.seeded && meta?.durationReady && Number.isFinite(meta.durationMs)) {
         state.totalMs = Math.max(state.totalMs, meta.durationMs);
         state.seeded = true;
@@ -51,5 +62,9 @@ export class WorkingClock {
   value(id) {
     const state = this.sessions.get(id);
     return state && (state.seeded || state.working || state.totalMs > 0) ? state.totalMs : null;
+  }
+
+  ticking(id) {
+    return this.sessions.get(id)?.working;
   }
 }

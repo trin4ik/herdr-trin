@@ -97,3 +97,17 @@ test("rename or reattachment preserves time; another session has its own clock",
   clock.sync([], 4000);
   assert.equal(clock.value("local/ses_2"), null);
 });
+
+test("turn time ticks from the running snapshot, settles at last completion, and resets on a new prompt", () => {
+  const clock = new WorkingClock();
+  const turn = { durationMode: "turn", durationStartedAt: 90000, durationReady: true, durationMs: 8000 };
+  sample(clock, 0, agent, turn);
+  assert.equal(clock.value(agent.id), 8000);
+  sample(clock, 3000, agent, turn);
+  assert.equal(clock.value(agent.id), 11000);
+  sample(clock, 5000, { ...agent, status: "idle" }, { ...turn, durationMs: 11500 });
+  sample(clock, 60000, { ...agent, status: "idle" }, { ...turn, durationMs: 11500 });
+  assert.equal(clock.value(agent.id), 11500);
+  sample(clock, 65000, agent, { ...turn, durationStartedAt: 155000, durationMs: 200 });
+  assert.equal(clock.value(agent.id), 200);
+});

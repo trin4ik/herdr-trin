@@ -61,11 +61,18 @@ export function buildSessions(snapshots, bindings, projects, paths = new Map()) 
     const { folder } = session;
     const status = session.running ? (terminal?.blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
+    const model = provider.model?.(terminal?.model || session.model);
+    let metrics = notify ? session.metrics : null;
+    if (notify && (terminal?.contextTokens != null || terminal?.contextLimit != null)) {
+      metrics = { ...metrics, meta: { ...metrics?.meta,
+        contextTokens: terminal.contextTokens ?? metrics?.meta?.contextTokens,
+        contextLimit: terminal.contextLimit ?? metrics?.meta?.contextLimit } };
+    }
     rows.set(id, { id, provider: provider.id, sessionID: session.id, machine, folder, list, notify, terminal, title, status,
-      model: terminal?.model || session.model, viewRevision: provider.view && session.unread ? (session.updated ?? true) : null,
+      model, viewRevision: provider.view && session.unread ? (session.updated ?? true) : null,
       visible: visible.has(id), closed: session.closed, updated: session.updated,
       attention: notify && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
-      project: projectFor(projects, machine, folder, paths.get(machine)), metrics: notify ? session.metrics : null });
+      project: projectFor(projects, machine, folder, paths.get(machine)), metrics });
   }
   const byTerminal = Object.fromEntries(bindings.all.filter(b => b.labeled && titles.has(b.id))
     .sort((a, b) => a.address.localeCompare(b.address))

@@ -44,7 +44,7 @@ function fixture(width = 268, settings = {}) {
   const spaces = [{ id: "space", name: "Herdr", active: true, machine: null, tabs: [{ id: "tab" }] }];
   const terminals = [], panes = [], commands = [], badges = [], writes = [], storage = {};
   const t = { accent: "#8ab4f8", chrome: "#101112", selected: "#25272b", muted: "#999999", dim: "#777777",
-    idle: "#777777", working: "#d9bc65", blocked: "#e09080", done: "#8cb383" };
+    idle: "#777777", working: "#d9bc65", blocked: "#e09080", done: "#8cb383", ansi3: "#e3814f" };
   const shared = { "trin.projects.v1": { projects: [{ id: "project", space: "space", name: "Project", folder: "/project" }] } };
   const context = { ...builder, openingArgv, providerFor, providers, Date: { now: () => now },
     props: () => settings, checking: () => true,
@@ -205,6 +205,7 @@ test("Sessions reserves the model icon column without rendering a provider mark 
   assert.deepEqual(spacer.childNodes, []);
   assert.ok(!nodes(row).some(n => n.attrs.asset));
   assert.equal(text(content), "fixture@medium");
+  assert.equal(nodes(content).find(n => n.childNodes.includes("@medium")).attrs.text_color[0], f.t.ansi3);
   assert.match(row.attrs.tooltip[0], /openai\/gpt-fixture · medium.*\nМодель последнего шага/);
 });
 
@@ -212,20 +213,27 @@ const agyConversation = "12345678-1234-1234-1234-123456789abc";
 const agyAddress = `antigravity-session:/${agyConversation}`;
 const agySession = extra => session("agy fixture", { provider: "antigravity", id: agyConversation, ...extra });
 
-test("Antigravity second line shows the tool and terminal model, then marks a visible result once per revision", async () => {
+test("Antigravity shows its logo, short model and Work metrics; a visible result is marked once per revision", async () => {
   const f = fixture();
   f.terminals.push({ address: "t1", state: "live", foreground: { name: "agy" },
-    labels: { "agy.conversation": agyConversation, "agy.model": "gemini-fixture" } });
+    labels: { "agy.conversation": agyConversation, "agy.model": "4 Neon High",
+      "agy.context": "12345", "agy.context_size": "100000" } });
   f.panes.push({ terminal: "t1", pane: "pane-t1", tab: "tab" });
   const tab = f.spaces[0].tabs[0];
-  const first = agySession({ unread: true, updated: 10, outcome: "succeeded" });
+  const first = agySession({ unread: true, updated: 10, outcome: "succeeded",
+    metrics: { meta: { durationMode: "turn", durationReady: true, durationMs: 5000 } } });
   f.setSessions([session("opencode", { running: true }), first]);
-  const detail = byID(f.panel.render(), `agent-${agyAddress}-model`);
-  assert.equal(text(detail), "Antigravity · gemini-fixture");
+  const root = f.panel.render();
+  const detail = byID(root, `agent-${agyAddress}-model`);
+  assert.equal(text(detail), "Neon@high");
+  assert.equal(nodes(detail).find(n => n.childNodes.includes("@high")).attrs.text_color[0], f.t.ansi3);
   const logo = nodes(detail).find(n => n.attrs.asset);
   assert.equal(logo.attrs.asset[0], "mods/trin-agents/providers/antigravity/logo.svg");
   assert.equal(logo.attrs.text_color[0], f.t.muted);
-  assert.equal(byID(f.panel.render(), `agent-${agyAddress}-context`), undefined);
+  const context = byID(root, `agent-${agyAddress}-context`);
+  assert.equal(text(context), "12.3k");
+  assert.match(context.attrs.tooltip[0], /100,000 tokens/);
+  assert.equal(text(byID(root, `agent-${agyAddress}-time`)), "00:05");
   assert.deepEqual(f.actions, []);
   tab.active = true;
   f.context.window = () => ({ visible: false });
@@ -239,6 +247,13 @@ test("Antigravity second line shows the tool and terminal model, then marks a vi
   f.setSessions([{ ...first, updated: 11 }]);
   await Promise.all(f.tasks);
   assert.equal(f.actions.length, 2);
+  f.terminals.length = 0;
+  f.setSessions([{ ...first, closed: now }]);
+  f.panel.chooseList("background", f.cx);
+  const background = f.panel.render();
+  assert.ok(byID(background, `agent-${agyAddress}-model`));
+  assert.equal(byID(background, `agent-${agyAddress}-context`), undefined);
+  assert.equal(byID(background, `agent-${agyAddress}-time`), undefined);
 });
 
 test("Antigravity opens with configured argv and closes all bound tabs from the tab strip", async () => {
