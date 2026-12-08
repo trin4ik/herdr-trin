@@ -1,13 +1,17 @@
 const EFFORT = /[\s-]+(low|medium|high|xhigh|max)$/i;
-const FAMILIES = { neon: "Neon", hydrogen: "Hydrogen", opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", gpt: "GPT" };
+const FAMILIES = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", gpt: "GPT" };
+const title = word => word[0].toUpperCase() + word.slice(1).toLowerCase();
 
 function model(label) {
   if (typeof label !== "string" || !label.trim()) return null;
   const raw = label.trim();
-  const effort = raw.match(EFFORT);
-  const base = effort ? raw.slice(0, effort.index) : raw;
-  const match = base.match(/^(?:gemini[\s-]+)?\d+(?:\.\d+)?[\s-]+(neon|hydrogen)$/i)
-    ?? base.match(/^(?:claude[\s-]+)?(opus|sonnet|haiku)(?:[\s-]|$)/i)
+  // Status line names look like "Gemini 4 Neon (High)"; hooks send "gemini-4-neon-high".
+  const plain = raw.replace(/[()]/g, " ").replace(/\s+/g, " ").trim();
+  const effort = plain.match(EFFORT);
+  const base = effort ? plain.slice(0, effort.index) : plain;
+  const gemini = base.match(/^(?:gemini[\s-]+)?\d+(?:\.\d+)?[\s-]+([a-z]+)$/i);
+  if (gemini) return { name: title(gemini[1]), variant: effort?.[1].toLowerCase(), description: raw };
+  const match = base.match(/^(?:claude[\s-]+)?(opus|sonnet|haiku)(?:[\s-]|$)/i)
     ?? base.match(/^(gpt)(?:[\s-]|$)/i);
   return {
     name: FAMILIES[match?.[1].toLowerCase()] ?? base.slice(0, 128),

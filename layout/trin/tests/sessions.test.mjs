@@ -65,6 +65,8 @@ test("Antigravity model labels use short names and a trailing effort", () => {
     ["gemini-4-neon-high", "Neon", "high"],
     ["gemini-4-hydrogen-medium", "Hydrogen", "medium"],
     ["4 Neon High", "Neon", "high"],
+    ["Gemini 4 Neon (High)", "Neon", "high"],
+    ["Gemini 4 Carbon (Medium)", "Carbon", "medium"],
     ["4 Hydrogen Max", "Hydrogen", "max"],
     ["claude-opus-5-5-thinking", "Opus", undefined],
     ["Claude Opus 5.5", "Opus", undefined],
