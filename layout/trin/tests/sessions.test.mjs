@@ -188,6 +188,10 @@ test("an Antigravity window that Herdr-core sees working shows the session worki
   assert.equal(row("working").metrics.meta.durationRunning, true);
   assert.equal(row("blocked").status, "blocked");
   assert.equal(row("idle").status, "idle");
+  const viaPane = buildSessions(new Map([["box", [{ provider: "antigravity", id, title: "x", running: false }]]]),
+    bindTerminals([{ ...t, status: undefined }], [{ terminal: "box/t1", tab: "tab", pane: "p1", status: "working" }],
+      [{ id: "s", machine: "box", active: true, tabs: [{ id: "tab", active: true }] }]), []).rows[0];
+  assert.equal(viaPane.status, "working");
 });
 
 test("Antigravity windows started without the hook are bound by --conversation in argv", async () => {
