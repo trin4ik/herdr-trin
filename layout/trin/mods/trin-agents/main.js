@@ -377,7 +377,7 @@ export default class Agents extends View {
         .when(category === "background" && this.backgroundRunning, el => el.child(statusIndicator(t, "working")));
     };
     const switchLabel = `Рабочие ${count("work")} · Фоновые ${count("background")}`;
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+    return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
       .when(!collapsed, el => el.child(h_flex().id("sessions-title").h(28).flex_none().pl(16).pr(10).items_center()
         .text_size(11).text_color(t.dim).child("Сессии")))
       .when(!collapsed, el => el.child(h_flex().w_full().px(8).pb(5).gap(4).flex_none().text_size(11)
