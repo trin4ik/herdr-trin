@@ -72,7 +72,7 @@ test("tabs render and act on the focused unregistered Space instead of the selec
   f.panel.closeTab();
   assert.deepEqual(f.commands.map(c => [c.command, c.args?.id]), [
     ["trin-projects.new-tab", undefined], ["trin-projects.new-terminal", undefined],
-    ["tab.select", "b"], ["tab.close", "a"],
+    ["tab.select", "b"], ["trin-agents.close-tab--a", undefined],
   ]);
 });
 
@@ -111,7 +111,7 @@ test("the cross closes any tab, working or not, and never closes a stale target"
   find(f.panel.render(), "close-a").handlers.on_click({}, cx);
   find(f.panel.render(), "close-b").handlers.on_click({}, cx);
   f.panel.closeTab("missing");
-  assert.deepEqual(f.commands.map(x => [x.command, x.args.id]), [["tab.close", "a"], ["tab.close", "b"]]);
+  assert.deepEqual(f.commands.map(x => x.command), ["trin-agents.close-tab--a", "trin-agents.close-tab--b"]);
 });
 
 test("click selects, double-click renames; leaving the strip cancels without reordering", () => {
@@ -200,7 +200,8 @@ test("tabs follow the current label's title without changing native names or hid
   const a = make("t1"), b = make("t2");
   f.setTerminals([a, b], [{ tab: "a", terminal: "t1" }, { tab: "b", terminal: "t2", title: "OC | Other caption" }]);
   const name = id => find(f.panel.render(), `tab-${id}`).childNodes[0].childNodes[0];
-  const value = { machine: null, sessionID: "ses_live", title: "Full server name" };
+  const value = { machine: null, sessionID: "ses_live", title: "Full server name",
+    label: "opencode.session", program: JSON.stringify(["opencode", null, null, null]) };
   f.sharedState["trin.sessions.v2"] = { byTerminal: { t1: value, t2: value } };
   assert.equal(name("a"), "Full server name");
   assert.equal(name("b"), "Full server name");
@@ -272,13 +273,13 @@ test("Files/Changes preference survives visiting a project with no native Space"
   assert.equal(f.commands.at(-1).command, "layout.show");
 });
 
-test("closing an OpenCode tab hands it to Sessions, which closes the session and its tabs", () => {
+test("closing a session tab hands the live tab ID to Sessions", () => {
   const list = [{ id: "space", active: true, tabs: [{ ...tab("a"), status: "working" }] }];
   const f = fixture("trin-tabs", list);
   f.setTerminals([{ address: "box/t1", machine: "box", state: "live", foreground: { name: "opencode" },
     labels: { "opencode.session": "ses_one" } }], [{ tab: "a", terminal: "box/t1" }]);
   f.panel.closeTab("a");
   assert.deepEqual(f.commands.map(x => [x.command, x.args?.id]), [
-    [`trin-agents.close-session--${encodeURIComponent(JSON.stringify({ machine: "box", sessionID: "ses_one" }))}`, undefined],
+    ["trin-agents.close-tab--a", undefined],
   ]);
 });

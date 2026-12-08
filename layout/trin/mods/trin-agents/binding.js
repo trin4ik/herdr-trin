@@ -1,21 +1,24 @@
-// Terminal identity comes only from the TUI label or an explicit resume flag.
-export const sessionAddress = (machine, id) => `opencode-session:${encodeURIComponent(machine ?? "")}/${id}`;
-export const validSessionID = id => typeof id === "string" && /^ses[A-Za-z0-9_-]+$/.test(id);
+import { providers } from "./providers/index.js";
+
+export const sessionAddress = (machine, provider, id) =>
+  `${provider}-session:${encodeURIComponent(machine ?? "")}/${encodeURIComponent(id)}`;
+const basename = name => (name ?? "").split(/[\\/]/).at(-1);
 
 export function terminalBinding(terminal) {
+  if (terminal.state !== "live") return null;
   const argv = terminal.foreground?.argv ?? [];
-  const program = (terminal.foreground?.name ?? "").split(/[\\/]/).at(-1);
-  const executable = (argv[0] ?? "").split(/[\\/]/).at(-1);
-  if (terminal.state !== "live" || !(program === "opencode" || executable === "opencode"
-    || terminal.report?.app === "opencode" || terminal.status?.app === "opencode")) return null;
-  const label = terminal.labels?.["opencode.session"];
-  if (label != null) return validSessionID(label) ? { sessionID: label, labeled: true } : null;
-
-  const ids = [];
-  for (let i = 1; i < argv.length && argv[i] !== "--"; i++) {
-    if (argv[i] === "--session" || argv[i] === "-s") ids.push(argv[++i]);
-  }
-  return ids.length === 1 && validSessionID(ids[0]) ? { sessionID: ids[0], labeled: false } : null;
+  const foreground = [terminal.foreground?.name, argv[0]];
+  const reports = [terminal.report?.app, terminal.status?.app];
+  const provider = providers.find(p => foreground.some(name => p.programs.includes(basename(name))))
+    ?? providers.find(p => p.appReports && reports.some(name => p.programs.includes(name)));
+  if (!provider) return null;
+  const label = terminal.labels?.[provider.label];
+  const sessionID = label ?? provider.resumeID?.(argv);
+  if (!provider.validID(sessionID)) return null;
+  const model = terminal.labels?.[provider.modelLabel];
+  const proof = label == null ? null : { label: provider.label, program: JSON.stringify([...foreground, ...reports]) };
+  return { provider: provider.id, sessionID, labeled: label != null, proof,
+    model: typeof model === "string" ? model.slice(0, 128) : null };
 }
 
 export function bindTerminals(terminals, panes, spaces, focused) {
@@ -29,9 +32,10 @@ export function bindTerminals(terminals, panes, spaces, focused) {
     const p = panesByTerminal.get(address), target = tabs.get(p?.tab);
     const machine = target ? (target.space.machine ?? null)
       : terminal.machine ?? (address.includes("/") ? address.split("/")[0] : null);
-    const id = sessionAddress(machine, binding.sessionID);
+    const id = sessionAddress(machine, binding.provider, binding.sessionID);
     const isFocused = focused?.terminal === address || Boolean(p?.focused);
     const item = { ...binding, id, address, machine, focused: isFocused, pane: p?.pane, tab: target?.tab.id,
+      visible: Boolean(target?.space.active && (target.tab.active || isFocused)),
       space: target?.space.id, blocked: p?.status === "blocked",
       rank: isFocused ? 2 : target?.tab.active ? 1 : 0 };
     all.push(item);

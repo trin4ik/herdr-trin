@@ -12,12 +12,18 @@ MODS = ("trin-brand", "trin-projects", "trin-tabs", "trin-tab-menu", "trin-agent
 
 
 def ignored_mod_files(directory, names):
-    """Flat runtime modules only; don't copy ignored personal files from a dev tree."""
+    """Copy runtime modules and provider packages, never arbitrary subdirectories."""
+    root = Path(directory)
+    provider_registry = root.name == "providers" and root.parent.name == "trin-agents"
     ignored = []
     for name in names:
-        path = Path(directory) / name
+        path = root / name
         allowed = name == "mod.json" or path.suffix in {".js", ".py", ".svg", ".png", ".md", ".txt"}
-        if not allowed or path.is_dir() or path.is_symlink() or name.startswith(".") or ".local." in name:
+        if path.is_dir():
+            allowed = (root.name == "trin-agents" and name == "providers") or (
+                provider_registry and name.replace("-", "").isalnum()
+                and (path / "index.js").is_file() and (path / "bridge.py").is_file())
+        if not allowed or path.is_symlink() or name.startswith(".") or ".local." in name:
             ignored.append(name)
     return ignored
 

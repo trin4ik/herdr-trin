@@ -25,6 +25,9 @@ notice is retained at `docs/licenses/Lucide.txt`; brand logos are not Lucide ico
 - `layout/trin/mods/trin-agents/model-thinking-machines.svg`: monochrome vector
   adaptation of the official Thinking Machines site favicon, used for model
   identification; no trademark rights granted.
+- `layout/trin/mods/trin-agents/providers/antigravity/logo.svg`: monochrome
+  adaptation of the [official Antigravity favicon](https://antigravity.google/favicon.svg),
+  used to identify the CLI. The brand mark is excluded from this project's MIT grant.
 - `layout/trin/mods/trin-quotas/PROVIDER-ICONS-LICENSE.txt`: Ollama/Kimi SVGs
   from LobeHub Icons, MIT notice retained.
 - `layout/trin/mods/trin-quotas/provider-opencode.svg`: unmodified official

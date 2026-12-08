@@ -56,8 +56,7 @@ export default class Tabs extends View {
     if (shown[index]) run("tab.select", { id: shown[index].id });
   }
 
-  // Closing a tab closes it. An OpenCode tab is only a window onto a server
-  // session, so its session is closed too and keeps any work on the server.
+  // Sessions resolves the live terminal identity and closes all matching tabs.
   closeTab(id) {
     const list = spaces();
     const state = shared("trin.projects.v1"), workspace = this.workspaceSpace(list, state);
@@ -65,22 +64,7 @@ export default class Tabs extends View {
     const tab = id ? (state ? space?.tabs : list.flatMap(s => s.tabs))?.find(t => t.id === id)
       : space?.tabs.find(t => t.active);
     if (!tab) return;
-    const sessions = this.tabSessions(tab.id);
-    // Sessions closes every tab of the session, this one included.
-    if (!sessions.length) run("tab.close", { id: tab.id });
-    for (const target of sessions) run(`trin-agents.close-session--${encodeURIComponent(JSON.stringify(target))}`);
-  }
-
-  tabSessions(tab) {
-    const addresses = new Set(panes().filter(p => p.tab === tab && p.terminal).map(p => p.terminal));
-    const result = [];
-    for (const terminal of terminals()) {
-      const sessionID = terminal.labels?.["opencode.session"];
-      if (!addresses.has(terminal.address) || terminal.state !== "live" || !/^ses[A-Za-z0-9_-]+$/.test(sessionID ?? "")) continue;
-      const machine = terminal.machine ?? (terminal.address.includes("/") ? terminal.address.split("/")[0] : null);
-      result.push({ machine, sessionID });
-    }
-    return result;
+    run(`trin-agents.close-tab--${encodeURIComponent(tab.id)}`);
   }
 
   cancelDrag(cx) {
@@ -185,15 +169,12 @@ export default class Tabs extends View {
     // even if the Sessions view's deferred update has not run yet.
     const labels = new Map();
     for (const terminal of terminals()) {
-      const label = terminal.labels?.["opencode.session"];
-      if (!label || terminal.state !== "live") continue;
-      const programs = [terminal.foreground?.name, terminal.foreground?.argv?.[0], terminal.report?.app, terminal.status?.app];
-      if (programs.some(name => name?.split(/[\\/]/).at(-1) === "opencode")) labels.set(terminal.address, label);
+      const value = titles[terminal.address];
+      if (!value?.label || terminal.state !== "live" || terminal.labels?.[value.label] !== value.sessionID) continue;
+      const program = JSON.stringify([terminal.foreground?.name, terminal.foreground?.argv?.[0], terminal.report?.app, terminal.status?.app]);
+      if (program === value.program) labels.set(terminal.address, value.title);
     }
-    const sessionTitle = p => {
-      const value = titles[p?.terminal];
-      return value && labels.get(p?.terminal) === value.sessionID ? value.title : null;
-    };
+    const sessionTitle = p => labels.get(p?.terminal);
     const shown = this.visible(space);
     const root = layout();
     const bodyStack = find(root, "session-body");

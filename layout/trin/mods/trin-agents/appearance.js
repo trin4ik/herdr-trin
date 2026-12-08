@@ -48,11 +48,18 @@ function activityBadges(t, info, address) {
 export function modelDescription(meta) {
   if (!meta?.modelID) return null;
   return `${meta.providerID ?? "?"}/${meta.modelID}${meta.variant ? ` · ${meta.variant}` : ""}`
-    + (meta.modelFromHistory ? "\nМодель последнего шага OpenCode; модель сессии не задана" : "")
+    + (meta.modelFromHistory ? "\nМодель последнего шага; модель сессии не задана" : "")
     + (meta.stale ? "\nПоследняя известная модель; обновление недоступно" : "");
 }
 
-export function sessionDetails(t, meta, activity, elapsed, address) {
+export function sessionDetails(t, row, provider, tool, elapsed) {
+  const { id: address, metrics } = row;
+  if (tool) return h_flex().id(`agent-${address}-model`).h(LINE_HEIGHT).min_w(0).gap(MODEL_GAP)
+    .items_center().text_size(12).text_color(t.muted).tooltip(tool)
+    .child(h_flex().size(LINE_HEIGHT).flex_none().items_center().justify_center()
+      .child(svg(provider.logo).size(12).text_color(t.muted)))
+    .child(div().min_w(0).truncate().child(tool));
+  const { meta, activity } = metrics ?? {};
   const model = meta?.modelID;
   const modelTitle = modelDescription(meta) ?? "Model data unavailable";
   const timingTitle = "Accumulated session work time; runs continuously while status is Working"

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 
 SPEC = importlib.util.spec_from_file_location(
-    "sessions_bridge", Path(__file__).parents[1] / "mods/trin-agents/bridge.py",
+    "sessions_bridge", Path(__file__).parents[1] / "mods/trin-agents/providers/opencode/bridge.py",
 )
 bridge = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bridge)
@@ -138,7 +138,7 @@ class BridgeTests(unittest.TestCase):
         result, state = bridge.snapshot(api, {"ses_reopened"}, {}, set(), NOW)
         self.assertEqual([r["id"] for r in result], ["ses_work", "ses_closed", "ses_reopened"])
         self.assertEqual([r["id"] for r in result if "metrics" in r], ["ses_work", "ses_reopened"])
-        self.assertEqual(result[1]["metadata"], closed)
+        self.assertEqual(result[1]["closed"], 1)
         self.assertEqual(set(state["metrics"]), {"ses_work", "ses_reopened"})
 
     def test_work_metrics_reuse_cache_and_invalidate_only_the_affected_session(self):

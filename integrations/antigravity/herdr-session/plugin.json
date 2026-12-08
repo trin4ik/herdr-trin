@@ -1,0 +1,5 @@
+{
+  "name": "herdr-session",
+  "version": "0.1.0",
+  "description": "Labels the current Herdr terminal with the Antigravity root conversation and model."
+}

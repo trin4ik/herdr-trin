@@ -1,0 +1,10 @@
+{
+  "herdr-session": {
+    "SessionStart": [
+      {"type": "command", "command": "./label.py", "timeout": 5}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "./label.py", "timeout": 5}
+    ]
+  }
+}

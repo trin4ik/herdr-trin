@@ -3,7 +3,8 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { terminals, panes, spaces, machines, focused, run, notify, theme, shared, setShared, setAgentOrder,
   setBadge, layout, checking, nextCommand, props, openOverlay, closeOverlay, window } from "herdr";
-import { bindTerminals } from "./binding.js";
+import { bindTerminals, sessionAddress } from "./binding.js";
+import { openingArgv, providerFor } from "./providers/index.js";
 import { buildSessions, LISTS, openingSpace, PendingOpens, projectFor, sameProjection, SESSIONS_KEY } from "./sessions.js";
 import { bridgeRequest, SessionFeed } from "./feed.js";
 import { WorkingClock } from "./metrics.js";
@@ -51,6 +52,7 @@ export default class Agents extends View {
     }
     this.list = "work";
     this.closing = new Map();
+    this.viewing = new Map();
     this.order = parseOrder(localStorage.getItem(ORDER_KEY) ?? localStorage.getItem("pins"));
     this.lastActiveSpaces = new Map();
     this.opening = new PendingOpens();
@@ -68,6 +70,11 @@ export default class Agents extends View {
         if (this.closed) return;
         if (command === "show-working") this.chooseList("work", cx);
         if (command === "show-background") this.chooseList("background", cx);
+        if (command.startsWith("close-tab--")) {
+          let tab;
+          try { tab = decodeURIComponent(command.slice("close-tab--".length)); } catch { continue; }
+          this.closeTab(tab, cx);
+        }
         if (command.startsWith("close-session--")) {
           let target;
           try { target = JSON.parse(decodeURIComponent(command.slice("close-session--".length))); } catch { continue; }
@@ -109,6 +116,7 @@ export default class Agents extends View {
       this.feed.sync(hosts, bindings, cx, projects);
     }
     if (topologyChanged || fromBridge) this.applySnapshot(bindings, projects, now, cx);
+    this.syncViews(cx);
     this.syncClock(now, cx);
   }
 
@@ -118,22 +126,21 @@ export default class Agents extends View {
     const result = new Map();
     for (const [machine, sessions] of this.feed.snapshots) {
       result.set(machine, sessions.map(session => {
-        const pending = this.closing.get(`${machine ?? ""}/${session.id}`);
+        const id = sessionAddress(machine, session.provider, session.id);
+        const pending = this.closing.get(id);
         if (!pending) return session;
-        const closed = session.metadata?.herdr?.owner === session.id ? session.metadata.herdr.closed : null;
-        if (now > pending.until || closed >= pending.closed) {
-          this.closing.delete(`${machine ?? ""}/${session.id}`);
+        if (now > pending.until || (pending.confirmed != null && session.closed === pending.confirmed)) {
+          this.closing.delete(id);
           return session;
         }
-        const time = session.running ? session.time : { ...session.time, viewed: session.time?.idle };
-        return { ...session, time, metadata: { herdr: { owner: session.id, closed: pending.closed } } };
+        return { ...session, unread: session.running && session.unread, closed: pending.closed };
       }));
     }
     return result;
   }
 
   applySnapshot(bindings, projects, now, cx) {
-    const { rows, projection } = buildSessions(this.snapshots(now), bindings, projects, now, this.feed.paths);
+    const { rows, projection } = buildSessions(this.snapshots(now), bindings, projects, this.feed.paths);
     if (!sameProjection(projection, shared(SESSIONS_KEY))) setShared(SESSIONS_KEY, projection);
     const signature = JSON.stringify(rows);
     if (this.dataSignature !== signature) {
@@ -151,6 +158,25 @@ export default class Agents extends View {
       this.notifying = rows.filter(row => row.notify);
       this.updateRows(cx);
     }
+  }
+
+  syncViews(cx) {
+    const pending = new Set();
+    for (const row of this.data) {
+      const { id, machine, provider, sessionID, viewRevision, visible } = row;
+      if (viewRevision == null) continue;
+      pending.add(id);
+      if (!visible || window()?.visible === false || this.viewing.get(id) === viewRevision) continue;
+      this.viewing.set(id, viewRevision);
+      cx.spawn(async () => {
+        try {
+          await bridgeRequest(machine, providerFor(provider), { action: "view", sessionID, revision: viewRevision });
+        } catch {
+          if (this.viewing.get(id) === viewRevision) this.viewing.delete(id);
+        }
+      });
+    }
+    for (const id of this.viewing.keys()) if (!pending.has(id)) this.viewing.delete(id);
   }
 
   syncClock(now, cx) {
@@ -189,11 +215,30 @@ export default class Agents extends View {
     this.syncClock(Date.now(), cx);
   }
 
-  openSession(row) {
+  openSession(row, cx) {
     const list = spaces(), bindings = currentBindings(list);
     const now = Date.now();
     this.opening.reconcile(bindings, now);
     const terminal = bindings.preferred.get(row.id);
+    const { machine, folder, sessionID } = row;
+    const provider = providerFor(row.provider);
+    const markOpen = () => {
+      if (row.closed == null) return;
+      const pending = this.closing.get(row.id);
+      cx.spawn(async cx => {
+        try {
+          await pending?.request.catch(() => {});
+          if (this.closing.has(row.id) && this.closing.get(row.id) !== pending) return;
+          await bridgeRequest(machine, provider, { action: "open", sessionID });
+          if (pending && this.closing.get(row.id) === pending) {
+            this.closing.delete(row.id);
+            if (!this.closed) this.refresh(cx, true);
+          }
+        } catch {
+          // The terminal can still have opened; keep the last confirmed mark.
+        }
+      });
+    };
     if (terminal) {
       if (terminal.space) selectProject(terminal.space);
       if (terminal.pane) {
@@ -204,10 +249,10 @@ export default class Agents extends View {
       } else {
         run("terminal.peek", { terminal: terminal.address });
       }
+      markOpen();
       return;
     }
 
-    const { machine, folder, sessionID } = row;
     if (!machines().some(m => m.name === machine && m.layout === "ready")) {
       sessionError("Машина с этой сессией сейчас недоступна.");
       return;
@@ -222,33 +267,57 @@ export default class Agents extends View {
       sessionError("На машине сессии нет открытого пространства.");
       return;
     }
-    if (!this.opening.begin(row.id, now)) return;
+    const argv = openingArgv(provider, sessionID, props()?.providerArgv);
+    if (!argv || !this.opening.begin(row.id, now)) return;
     selectProject(space.id);
-    run("tab.new", { space: space.id, folder, argv: ["opencode", "--session", sessionID] });
+    run("tab.new", { space: space.id, folder, argv });
     // Opened again: it belongs to Work, even after its tab is later replaced.
-    if (row.list === "background") bridgeRequest(machine, { action: "open", sessionID }).catch(() => {});
+    markOpen();
   }
 
-  // Closing a session closes every tab showing it. Its work goes on on the
-  // server; the list shows it in Background until it finishes and is seen.
-  dismiss({ machine = null, sessionID }, cx) {
-    if (typeof sessionID !== "string") return;
-    const id = `${machine ?? ""}/${sessionID}`, now = Date.now();
-    const tabs = new Set(currentBindings(spaces()).all
-      .filter(binding => binding.machine === machine && binding.sessionID === sessionID && binding.tab).map(binding => binding.tab));
+  closeTab(tab, cx) {
+    const list = spaces();
+    if (!list.some(space => space.tabs.some(item => item.id === tab))) return;
+    const bindings = currentBindings(list);
+    const targets = new Map(bindings.all.filter(binding => binding.tab === tab).map(binding => [binding.id, binding]));
+    this.dismissSessions([...targets.values()], cx, bindings, tab);
+  }
+
+  dismiss(target, cx) {
+    if (!target || !providerFor(target.provider)?.validID(target.sessionID)) return;
+    this.dismissSessions([target], cx, currentBindings(spaces()));
+  }
+
+  // Closing a session closes every tab showing it.
+  dismissSessions(targets, cx, bindings, tab) {
+    const now = Date.now();
+    const ids = new Set(targets.map(({ machine, provider, sessionID }) => sessionAddress(machine, provider, sessionID)));
+    const tabs = new Set(bindings.all.filter(binding => binding.tab && ids.has(binding.id)).map(binding => binding.tab));
+    if (tab) tabs.add(tab);
     for (const tab of tabs) run("tab.close", { id: tab });
-    if (!this.feed) return;
-    this.closing.set(id, { closed: now, until: now + CLOSE_GRACE });
+    if (!this.feed || !ids.size) return;
+    for (const { machine, provider, sessionID } of targets) {
+      const id = sessionAddress(machine, provider, sessionID);
+      const previous = this.closing.get(id);
+      const request = (previous?.request.catch(() => {}) ?? Promise.resolve())
+        .then(() => bridgeRequest(machine, providerFor(provider), { action: "close", sessionID }));
+      const pending = { closed: now, until: now + CLOSE_GRACE, request };
+      this.closing.set(id, pending);
+      cx.spawn(async cx => {
+        try {
+          const result = await request;
+          if (this.closing.get(id) === pending && Number.isFinite(result?.closed)) {
+            pending.confirmed = result.closed;
+            if (!this.closed) this.refresh(cx, true);
+          }
+        } catch {
+          if (this.closing.get(id) === pending) this.closing.delete(id);
+          sessionError("Не удалось закрыть сессию.");
+          if (!this.closed) this.refresh(cx, true);
+        }
+      });
+    }
     this.applySnapshot(currentBindings(spaces()), projectState()?.projects ?? [], now, cx);
-    cx.spawn(async cx => {
-      try {
-        await bridgeRequest(machine, { action: "close", sessionID });
-      } catch {
-        this.closing.delete(id);
-        sessionError("Не удалось закрыть сессию.");
-        if (!this.closed) this.refresh(cx, true);
-      }
-    });
   }
 
   cancelDrag(cx) {
@@ -287,7 +356,7 @@ export default class Agents extends View {
         cx.stop_propagation();
         this.cancelDrag(cx);
         openOverlay({ mod: "trin-agents", kind: "popup", width: 200, props: { sessionMenu: {
-          machine: row.machine, sessionID: row.sessionID,
+          machine: row.machine, provider: row.provider, sessionID: row.sessionID,
         } } });
       })
       .on_mouse_move((event, cx) => {
@@ -301,7 +370,7 @@ export default class Agents extends View {
         this.dragTarget(event, id, cx);
         const { id: source, active, over, after } = this.drag;
         this.cancelDrag(cx);
-        if (!active && source === id) this.openSession(row);
+        if (!active && source === id) this.openSession(row, cx);
         else if (active && over && event.local_position && event.bounds) {
           const order = moveSession(this.rows, this.order, source, over, after);
           if (order !== this.order) {
@@ -318,7 +387,10 @@ export default class Agents extends View {
     const pic = spaceAvatar(project ?? { name: "Без проекта", machine, folder }, t);
     const active = Boolean(row.terminal?.focused);
     const ready = notify && status === "done";
-    const model = notify ? modelDescription(row.metrics?.meta) : null;
+    const provider = providerFor(row.provider);
+    const tool = provider?.logo ? [provider.name, row.model].filter(Boolean).join(" · ") : null;
+    const model = tool ?? (notify ? modelDescription(row.metrics?.meta) : null);
+    const details = tool || (notify && provider?.metrics);
     const description = [title, project?.name ?? "Без проекта", STATUS_LABELS[status], model].filter(Boolean).join("\n");
     if (collapsed) {
       return h_flex().id(`ag-${row.id}`).h(36).w_full().flex_none().items_center().justify_center().tooltip(description)
@@ -331,7 +403,7 @@ export default class Agents extends View {
             .items_center().justify_center().child(ready
               ? svg("mods/workspace-chrome/check.svg").size(12).text_color(t.chrome) : statusIndicator(t, status, notify))));
     }
-    return v_flex().id(`ag-${row.id}`).px(8).pt(6).pb(6).h(notify ? 52 : 32).flex_none().rounded(8).gap(4)
+    return v_flex().id(`ag-${row.id}`).px(8).pt(6).pb(6).h(details ? 52 : 32).flex_none().rounded(8).gap(4)
       .when(active && !ready, el => el.bg(t.selected))
       .when(ready, el => el.bg(COMPLETION_BLUE + "30"))
       .hover(s => s.bg(ready ? COMPLETION_BLUE + "3b" : t.hover))
@@ -339,8 +411,7 @@ export default class Agents extends View {
         .child(div().h(18).line_height("18px").flex_1().min_w(0).truncate()
           .text_color(status === "idle" && !active ? t.muted : t.foreground).tooltip(description).child(title))
         .child(statusIndicator(t, status, notify)))
-      .when(notify, el => el.child(sessionDetails(t, row.metrics?.meta, row.metrics?.activity,
-        this.clock.value(row.id), row.id)));
+      .when(details, el => el.child(sessionDetails(t, row, provider, tool, this.clock.value(row.id))));
   }
 
   renderMenu(t) {

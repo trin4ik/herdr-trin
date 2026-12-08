@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 from urllib.error import HTTPError
@@ -44,6 +45,10 @@ class Unavailable(Exception):
     pass
 
 
+class NotInstalled(Exception):
+    pass
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -52,7 +57,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class API:
     def __init__(self, deadline):
         state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
-        info = json.loads((state / "opencode/service.json").read_text())
+        try:
+            info = json.loads((state / "opencode/service.json").read_text())
+        except FileNotFoundError:
+            if not shutil.which("opencode"):
+                raise NotInstalled()
+            raise
         self.url = info["url"].rstrip("/")
         self.parsed = urlsplit(self.url)
         if (self.parsed.scheme not in ("http", "https") or not self.parsed.hostname
@@ -515,13 +525,13 @@ def snapshot(api, attached, previous, events, now):
     for sid, session in sessions.items():
         if not session or (sid not in visible and sid not in attached):
             continue
-        row = {key: session[key] for key in ("id", "parentID", "outcome") if key in session}
-        row.update(title=short(session.get("title")), running=sid in busy,
-                   time={k: v for k, v in session["time"].items() if k in ("created", "updated", "busy", "idle", "viewed", "archived")},
-                   location={"directory": session["location"].get("directory")})
-        closed = closed_at(session)
-        if closed is not None:
-            row["metadata"] = {"herdr": {"owner": sid, "closed": closed}}
+        stamp = session["time"]
+        outcome = session.get("outcome")
+        row = {"id": sid, "title": short(session.get("title")), "folder": session["location"].get("directory"),
+               "parentID": session.get("parentID"), "archived": stamp.get("archived") is not None,
+               "running": sid in busy, "closed": closed_at(session), "outcome": outcome,
+               "unread": bool(outcome and (stamp.get("idle") or 0) > (stamp.get("viewed") or 0)),
+               "updated": stamp.get("updated")}
         if sid in work:
             saved = cache[sid]
             duration = saved.get("duration", {})
@@ -557,7 +567,7 @@ def follow(api, request, started):
 def real_paths(rows, folders):
     # Projects and OpenCode can spell one folder differently (/home vs a
     # symlinked /mnt/data path). Resolve both on the machine that owns them.
-    paths = {row["location"]["directory"] for row in rows if isinstance(row["location"].get("directory"), str)}
+    paths = {row["folder"] for row in rows if isinstance(row.get("folder"), str)}
     paths.update(folder for folder in folders[:256] if isinstance(folder, str))
     result = {}
     for path in paths:
@@ -600,8 +610,9 @@ def main():
         request = json.loads("".join(sys.argv[1:]))
         api = API(started + 19)
         if request.get("action") == "close":
-            close_session(api, request["sessionID"], int(time.time() * 1000))
-            result = {"ok": True}
+            now = int(time.time() * 1000)
+            close_session(api, request["sessionID"], now)
+            result = {"ok": True, "closed": now}
         elif request.get("action") == "open":
             open_session(api, request["sessionID"])
             result = {"ok": True}
@@ -610,6 +621,8 @@ def main():
                 request["state"] = unpack_state(request["state"])
             result = follow(api, request, started)
             result["state"] = pack_state(result["state"])
+    except NotInstalled:
+        result = {"ok": True, "available": False}
     except Exception:
         # Never send exception text, registration details, auth, or raw bodies.
         result = {"ok": False}

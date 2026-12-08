@@ -1,8 +1,8 @@
-// Join authoritative OpenCode snapshots with windows and project registry data.
+// Join normalized snapshots with windows and project registry data.
 import { sessionAddress } from "./binding.js";
+import { providerFor } from "./providers/index.js";
 
 export const SESSIONS_KEY = "trin.sessions.v2";
-export const DAY = 24 * 60 * 60 * 1000;
 export const LISTS = Object.freeze([
   Object.freeze({ id: "work", name: "Рабочие" }),
   Object.freeze({ id: "background", name: "Фоновые" }),
@@ -14,18 +14,11 @@ export const LISTS = Object.freeze([
 // - a session the person closed is in Background while it still works or
 //   has a result they have not seen, and is gone after that;
 // - any other session is in Work while it works or has an unseen result.
-export function closedAt(session) {
-  const tag = session.metadata?.herdr;
-  return tag?.owner === session.id && Number.isFinite(tag.closed) ? tag.closed : null;
-}
-
 export function sessionList(session, open) {
-  if (session.parentID || session.time?.archived != null) return null;
+  if (session.parentID || session.archived) return null;
   if (open) return "work";
-  const time = session.time ?? {};
-  const unread = Boolean(session.outcome) && time.idle > (time.viewed ?? 0);
-  if (!session.running && !unread) return null;
-  return closedAt(session) == null ? "work" : "background";
+  if (!session.running && !session.unread) return null;
+  return session.closed == null ? "work" : "background";
 }
 
 function directory(path) {
@@ -51,28 +44,38 @@ export function projectFor(projects, machine, folder, paths = {}) {
   return best;
 }
 
-export function buildSessions(snapshots, bindings, projects, now, paths = new Map()) {
+export function buildSessions(snapshots, bindings, projects, paths = new Map()) {
   const rows = new Map(), titles = new Map();
+  const visible = new Set(bindings.all.filter(b => b.visible).map(b => b.id));
   for (const [machine, sessions] of snapshots) for (const session of sessions) {
-    const id = sessionAddress(machine, session.id);
-    const title = session.title || "OpenCode";
+    const provider = providerFor(session.provider);
+    if (!provider) continue;
+    const id = sessionAddress(machine, provider.id, session.id);
+    const title = session.title || provider.name;
     titles.set(id, title);
     const terminal = bindings.preferred.get(id);
     const list = sessionList(session, Boolean(terminal));
     if (!list) continue;
-    const notify = list === "work", time = session.time ?? {};
-    const unseen = time.idle > (time.viewed ?? 0) && !terminal?.focused;
-    const folder = session.location?.directory;
+    const notify = list === "work";
+    const unseen = Boolean(session.unread && !terminal?.focused);
+    const { folder } = session;
     const status = session.running ? (terminal?.blocked ? "blocked" : "working")
       : session.outcome === "failed" ? "failed" : session.outcome === "succeeded" && unseen ? "done" : "idle";
-    rows.set(id, { id, sessionID: session.id, machine, folder, list, notify, terminal, title, status,
+    rows.set(id, { id, provider: provider.id, sessionID: session.id, machine, folder, list, notify, terminal, title, status,
+      model: terminal?.model || session.model, viewRevision: provider.view && session.unread ? (session.updated ?? true) : null,
+      visible: visible.has(id), closed: session.closed, updated: session.updated,
       attention: notify && (status === "blocked" || (unseen && (status === "done" || status === "failed"))),
       project: projectFor(projects, machine, folder, paths.get(machine)), metrics: notify ? session.metrics : null });
   }
   const byTerminal = Object.fromEntries(bindings.all.filter(b => b.labeled && titles.has(b.id))
     .sort((a, b) => a.address.localeCompare(b.address))
-    .map(b => [b.address, { machine: b.machine, sessionID: b.sessionID, title: titles.get(b.id) }]));
-  return { rows: [...rows.values()], projection: { byTerminal } };
+    .map(b => [b.address, { provider: b.provider, machine: b.machine, sessionID: b.sessionID, title: titles.get(b.id), ...b.proof }]));
+  const combined = [...rows.values()];
+  // Mix providers by recency without changing the default order of a single provider.
+  if (new Set(combined.map(row => row.provider)).size > 1) {
+    combined.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+  }
+  return { rows: combined, projection: { byTerminal } };
 }
 
 export function sameProjection(next, previous) {
@@ -81,7 +84,8 @@ export function sameProjection(next, previous) {
   return Boolean(before && Object.keys(before).length === entries.length
     && entries.every(([address, value]) => {
       const old = before[address];
-      return old && value.machine === old.machine && value.sessionID === old.sessionID && value.title === old.title;
+      return old && value.provider === old.provider && value.machine === old.machine && value.sessionID === old.sessionID
+        && value.title === old.title && value.label === old.label && value.program === old.program;
     }));
 }
 

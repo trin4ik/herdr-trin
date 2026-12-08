@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
+import { openingArgv, providerFor, providers } from "../mods/trin-agents/providers/index.js";
 
 function element() {
   const state = { childNodes: [], attrs: {}, handlers: {} };
@@ -28,13 +29,12 @@ const read = file => fs.readFileSync(new URL(`../mods/${file}`, import.meta.url)
 const builder = { View: class {}, div: element, svg: path => element().asset(path), image: path => element().imagePath(path),
   h_flex: element, v_flex: element };
 const now = 20000;
-const session = (name, extra = {}) => ({ id: `ses_${name}`, title: name, location: { directory: "/project/src" },
-  time: { created: now, idle: now }, ...extra });
+const session = (name, extra = {}) => ({ id: `ses_${name}`, provider: "opencode", title: name, folder: "/project/src", ...extra });
 const key = name => `opencode-session:/ses_${name}`;
 const rowID = name => `ag-${key(name)}`;
 const mouse = (y, local = 4) => ({ position: { x: 12, y }, local_position: { x: 12, y: local }, bounds: { width: 200, height: 52 } });
 
-function fixture(width = 268) {
+function fixture(width = 268, settings = {}) {
   const actions = [], tasks = [];
   const cx = { notify() {}, stop_propagation() {}, spawn: task => tasks.push(task(cx)),
     focus_handle: () => ({ focus() {} }), timer: { after: (_delay, callback) => {
@@ -46,9 +46,13 @@ function fixture(width = 268) {
   const t = { accent: "#8ab4f8", chrome: "#101112", selected: "#25272b", muted: "#999999", dim: "#777777",
     idle: "#777777", working: "#d9bc65", blocked: "#e09080", done: "#8cb383" };
   const shared = { "trin.projects.v1": { projects: [{ id: "project", space: "space", name: "Project", folder: "/project" }] } };
-  const context = { ...builder, Date: { now: () => now }, props: () => ({}), checking: () => true,
+  const context = { ...builder, openingArgv, providerFor, providers, Date: { now: () => now },
+    props: () => settings, checking: () => true,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, closeOverlay() {},
-    bridgeRequest: async (machine, request) => actions.push([machine, request]),
+    bridgeRequest: async (machine, provider, request) => {
+      actions.push([machine, provider.id, request]);
+      return request.action === "close" ? { closed: now } : {};
+    },
     theme: () => t, layout: () => ({ id: "sidebar", size: { px: width } }), window: () => ({ visible: true }),
     spaces: () => spaces, panes: () => panes, terminals: () => terminals, focused: () => null,
     machines: () => [{ name: null, layout: "ready" }], setAgentOrder() {},
@@ -77,17 +81,15 @@ function fixture(width = 268) {
   return { cx, panel, setSessions, attach, terminals, panes, commands, badges, writes, storage, context, t, spaces, click, shared, actions, tasks };
 }
 
-const closedBy = (name, closed = now) => ({ herdr: { owner: `ses_${name}`, closed } });
-
 test("Work and Background pills count rows; only Work gets metrics and attention; render never writes shared", () => {
   const f = fixture();
   f.attach("done"); f.attach("done", "t2");
   f.setSessions([
-    session("done", { outcome: "succeeded" }),
-    session("away", { running: true, metadata: closedBy("away"), metrics: { meta: { modelID: "m" } } }),
-    session("seen", { outcome: "succeeded", metadata: closedBy("seen"), time: { created: now, idle: now, viewed: now } }),
+    session("done", { outcome: "succeeded", unread: true }),
+    session("away", { running: true, closed: now, metrics: { meta: { modelID: "m" } } }),
+    session("seen", { outcome: "succeeded", closed: now }),
     session("child", { parentID: "ses_done", running: true }),
-    session("stand", { time: { created: now, idle: now, archived: now } }),
+    session("stand", { archived: true }),
   ]);
   assert.deepEqual(f.badges, ["1"]);
   f.panel.live = true;
@@ -113,30 +115,32 @@ test("closing closes every tab of the session, moves a working one to Background
   f.setSessions([session("busy", { running: true })]);
   byID(f.panel.render(), rowID("busy")).handlers["on_mouse_down:right"](mouse(10), f.cx);
   const menu = f.commands.at(-1).args.props.sessionMenu;
-  assert.equal(JSON.stringify(menu), JSON.stringify({ machine: null, sessionID: "ses_busy" }));
+  assert.equal(JSON.stringify(menu), JSON.stringify({ machine: null, provider: "opencode", sessionID: "ses_busy" }));
   f.commands.length = 0;
   f.panel.dismiss(menu, f.cx);
   await Promise.all(f.tasks);
   assert.deepEqual(f.commands.map(({ name, args }) => [name, args?.id]), [["tab.close", "tab"]]);
   f.terminals.length = 0; f.panes.length = 0;
   f.panel.refresh(f.cx);
-  assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, { action: "close", sessionID: "ses_busy" }]]));
+  assert.deepEqual(f.actions.map(([machine, provider, request]) => [machine, provider, request.action, request.sessionID]),
+    [[null, "opencode", "close", "ses_busy"]]);
   assert.equal(f.panel.counts.work, 0);
   assert.equal(f.panel.counts.background, 1);
   // A stale server snapshot does not bring it back.
   f.setSessions([session("busy", { running: true })]);
   assert.equal(f.panel.counts.background, 1);
-  f.setSessions([session("busy", { outcome: "succeeded", time: { created: now, idle: now, viewed: now }, metadata: closedBy("busy") })]);
+  f.setSessions([session("busy", { outcome: "succeeded", closed: now })]);
   assert.equal(JSON.stringify(f.panel.counts), JSON.stringify({ work: 0, background: 0 }));
 });
 
-test("opening a Background session asks the server to put it back in Work", () => {
+test("opening a Background session asks the server to put it back in Work", async () => {
   const f = fixture();
-  f.setSessions([session("away", { running: true, metadata: closedBy("away") })]);
+  f.setSessions([session("away", { running: true, closed: now })]);
   f.panel.chooseList("background", f.cx);
   f.click(byID(f.panel.render(), rowID("away")));
   assert.equal(f.commands.at(-1).name, "tab.new");
-  assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, { action: "open", sessionID: "ses_away" }]]));
+  await Promise.all(f.tasks);
+  assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, "opencode", { action: "open", sessionID: "ses_away" }]]));
 });
 
 test("click on an open session selects its existing tab and pane", () => {
@@ -153,7 +157,7 @@ test("an unattached session opens in the owning Space once, and cannot create a 
   const f = fixture();
   f.spaces.push({ id: "home", machine: null, tabs: [] });
   f.shared["trin.projects.v1"].projects.push({ id: "nested", space: "home", folder: "/project/src" });
-  f.setSessions([session("detached", { outcome: "succeeded" })]);
+  f.setSessions([session("detached", { outcome: "succeeded", unread: true })]);
   f.click(byID(f.panel.render(), rowID("detached")));
   f.click(byID(f.panel.render(), rowID("detached")));
   assert.deepEqual(f.commands.map(({ name, args }) => [name, args?.space, ...(args?.argv ?? [])]),
@@ -202,6 +206,56 @@ test("Sessions reserves the model icon column without rendering a provider mark 
   assert.ok(!nodes(row).some(n => n.attrs.asset));
   assert.equal(text(content), "fixture@medium");
   assert.match(row.attrs.tooltip[0], /openai\/gpt-fixture · medium.*\nМодель последнего шага/);
+});
+
+const agyConversation = "12345678-1234-1234-1234-123456789abc";
+const agyAddress = `antigravity-session:/${agyConversation}`;
+const agySession = extra => session("agy fixture", { provider: "antigravity", id: agyConversation, ...extra });
+
+test("Antigravity second line shows the tool and terminal model, then marks a visible result once per revision", async () => {
+  const f = fixture();
+  f.terminals.push({ address: "t1", state: "live", foreground: { name: "agy" },
+    labels: { "agy.conversation": agyConversation, "agy.model": "gemini-fixture" } });
+  f.panes.push({ terminal: "t1", pane: "pane-t1", tab: "tab" });
+  const tab = f.spaces[0].tabs[0];
+  const first = agySession({ unread: true, updated: 10, outcome: "succeeded" });
+  f.setSessions([session("opencode", { running: true }), first]);
+  const detail = byID(f.panel.render(), `agent-${agyAddress}-model`);
+  assert.equal(text(detail), "Antigravity · gemini-fixture");
+  const logo = nodes(detail).find(n => n.attrs.asset);
+  assert.equal(logo.attrs.asset[0], "mods/trin-agents/providers/antigravity/logo.svg");
+  assert.equal(logo.attrs.text_color[0], f.t.muted);
+  assert.equal(byID(f.panel.render(), `agent-${agyAddress}-context`), undefined);
+  assert.deepEqual(f.actions, []);
+  tab.active = true;
+  f.context.window = () => ({ visible: false });
+  f.panel.refresh(f.cx);
+  assert.deepEqual(f.actions, []);
+  f.context.window = () => ({ visible: true });
+  f.panel.refresh(f.cx);
+  f.panel.refresh(f.cx, true);
+  await Promise.all(f.tasks);
+  assert.deepEqual(f.actions.map(([, provider, request]) => [provider, request.action]), [["antigravity", "view"]]);
+  f.setSessions([{ ...first, updated: 11 }]);
+  await Promise.all(f.tasks);
+  assert.equal(f.actions.length, 2);
+});
+
+test("Antigravity opens with configured argv and closes all bound tabs from the tab strip", async () => {
+  const f = fixture(268, { providerArgv: { antigravity: ["agy", "--conversation", "{id}"] } });
+  f.setSessions([agySession({ running: true })]);
+  f.click(byID(f.panel.render(), `ag-${agyAddress}`));
+  assert.deepEqual(f.commands.at(-1).args.argv, ["agy", "--conversation", agyConversation]);
+  f.spaces[0].tabs.push({ id: "duplicate" });
+  for (const [address, tab] of [["t1", "tab"], ["t2", "duplicate"]]) {
+    f.terminals.push({ address, state: "live", foreground: { name: "agy" }, labels: { "agy.conversation": agyConversation } });
+    f.panes.push({ terminal: address, pane: `pane-${address}`, tab });
+  }
+  f.panel.closeTab("tab", f.cx);
+  await Promise.all(f.tasks);
+  assert.deepEqual(f.commands.filter(c => c.name === "tab.close").map(c => c.args.id), ["tab", "duplicate"]);
+  assert.deepEqual(f.actions.map(([, provider, request]) => [provider, request.action, request.sessionID]),
+    [["antigravity", "close", agyConversation]]);
 });
 
 test("Quotas still shows the existing provider marks", () => {

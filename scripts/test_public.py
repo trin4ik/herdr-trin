@@ -75,6 +75,10 @@ class InstallTest(unittest.TestCase):
                 asset = Path("mods/trin-agents") / name
                 self.assertEqual((root / asset).read_bytes(),
                                  (installer.ROOT / "layout/trin" / asset).read_bytes())
+            for name in ("index.js", "opencode/bridge.py", "antigravity/bridge.py", "antigravity/index.js", "antigravity/logo.svg"):
+                asset = Path("mods/trin-agents/providers") / name
+                self.assertEqual((root / asset).read_bytes(),
+                                 (installer.ROOT / "layout/trin" / asset).read_bytes())
             self.assertFalse((root / "mods/trin-quotas/gpui-kit.d.ts").exists())
             self.assertTrue((root / "mods/trin-projects/coredoc.py").is_file())
             with self.assertRaises(ValueError):
