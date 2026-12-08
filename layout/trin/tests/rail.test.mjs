@@ -143,6 +143,16 @@ test("opening a Background session asks the server to put it back in Work", asyn
   assert.equal(JSON.stringify(f.actions), JSON.stringify([[null, "opencode", { action: "open", sessionID: "ses_away" }]]));
 });
 
+test("a session without a recorded folder opens in the current space, without a folder", () => {
+  const f = fixture();
+  f.setSessions([session("nofolder", { running: true, folder: null })]);
+  f.click(byID(f.panel.render(), rowID("nofolder")));
+  const opened = f.commands.at(-1);
+  assert.equal(opened.name, "tab.new");
+  assert.equal("folder" in opened.args, false);
+  assert.deepEqual(opened.args.argv, ["opencode", "--session", "ses_nofolder"]);
+});
+
 test("click on an open session selects its existing tab and pane", () => {
   const f = fixture();
   f.attach("attached");

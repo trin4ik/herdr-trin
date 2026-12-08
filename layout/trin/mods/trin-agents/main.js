@@ -265,11 +265,13 @@ export default class Agents extends View {
       sessionError("Машина с этой сессией сейчас недоступна.");
       return;
     }
-    if (typeof folder !== "string" || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(folder) || /[\x00-\x1f]/.test(folder)) {
+    // Some tools do not record a folder; such a session opens in the machine's current space.
+    const knownFolder = typeof folder === "string" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(folder) && !/[\x00-\x1f]/.test(folder);
+    if (folder != null && !knownFolder) {
       sessionError("Не удалось определить каталог сессии.");
       return;
     }
-    const project = projectFor(projectState()?.projects ?? [], machine, folder, this.feed?.paths?.get(machine));
+    const project = knownFolder ? projectFor(projectState()?.projects ?? [], machine, folder, this.feed?.paths?.get(machine)) : null;
     const space = openingSpace({ ...row, project }, list, this.lastActiveSpaces.get(machine));
     if (!space) {
       sessionError("На машине сессии нет открытого пространства.");
@@ -278,7 +280,7 @@ export default class Agents extends View {
     const argv = openingArgv(provider, sessionID, props()?.providerArgv);
     if (!argv || !this.opening.begin(row.id, now)) return;
     selectProject(space.id);
-    run("tab.new", { space: space.id, folder, argv });
+    run("tab.new", knownFolder ? { space: space.id, folder, argv } : { space: space.id, argv });
     // Opened again: it belongs to Work, even after its tab is later replaced.
     markOpen();
   }
