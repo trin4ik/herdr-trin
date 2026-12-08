@@ -154,3 +154,11 @@ test("project match resolves symlinked spellings reported by the machine", () =>
   assert.equal(projectFor(projects, "srv", "/data/user/projects/app/.worktrees/x", paths)?.folder, "/home/user/projects/app");
   assert.equal(projectFor(projects, "srv", "/data/user/projects/other", paths), null);
 });
+
+test("Antigravity windows started without the hook are bound by --conversation in argv", async () => {
+  const { default: agy } = await import("../mods/trin-agents/providers/antigravity/index.js");
+  const id = "594d5079-0975-4051-ab55-87d2218a0de8";
+  assert.equal(agy.resumeID(["agy", `--conversation=${id}`, "--dangerously-skip-permissions"]), id);
+  assert.equal(agy.resumeID(["agy", "-r", id]), id);
+  assert.equal(agy.resumeID(["agy", "-c"]), null);
+});

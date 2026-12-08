@@ -24,6 +24,7 @@ OTHER = "10000000-0000-0000-0000-000000000004"
 IDLE = bridge.IDLE
 STAMP = "2026-12-08 14:06:16.99+00:00"
 AFTER = 1_800_000_000_000
+LATER = "2027-01-16 00:00:00+00:00"  # finished after Herdr started tracking (AFTER)
 
 
 class AgyTests(unittest.TestCase):
@@ -75,9 +76,10 @@ class AgyTests(unittest.TestCase):
         with patch.object(bridge, "clock_ms", return_value=AFTER):
             bridge.mark(self.db, self.state, "close", ROOT_ID)
             self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(bridge.read_marks(self.state), {ROOT_ID: {"closed": AFTER}})
+            self.assertEqual(bridge.read_marks(self.state), {bridge.SINCE: AFTER, ROOT_ID: {"closed": AFTER}})
             with self.conn:
-                self.conn.execute("UPDATE conversation_summaries SET not_fully_idle = 0")
+                self.conn.execute("UPDATE conversation_summaries SET not_fully_idle = 0, last_modified_time = ?"
+                                  " WHERE conversation_id = ?", (LATER, ROOT_ID))
             idle = self.rows()[ROOT_ID]
             self.assertTrue(idle["unread"])
             self.assertEqual(idle["closed"], AFTER)
@@ -87,10 +89,16 @@ class AgyTests(unittest.TestCase):
             self.assertFalse(self.rows()[ROOT_ID]["unread"])
             bridge.mark(self.db, self.state, "open", ROOT_ID)
             self.assertIsNone(self.rows()[ROOT_ID]["closed"])
-            self.assertEqual(bridge.read_marks(self.state)[ROOT_ID], {"viewed": AFTER})
+            self.assertEqual(bridge.read_marks(self.state)[ROOT_ID], {"viewed": idle["updated"]})
             bridge.mark(self.db, self.state, "close", OTHER)
             self.assertFalse(self.rows()[OTHER]["unread"])
             self.assertEqual(self.rows()[OTHER]["closed"], AFTER)
+
+    def test_first_run_does_not_flood_work_with_old_results(self):
+        self.add()
+        with patch.object(bridge, "clock_ms", return_value=AFTER):
+            self.assertFalse(self.rows()[ROOT_ID]["unread"])
+        self.assertEqual(bridge.read_marks(self.state), {bridge.SINCE: AFTER})
 
     def test_poll_waits_for_wal_or_state_with_no_real_sleep(self):
         self.add()

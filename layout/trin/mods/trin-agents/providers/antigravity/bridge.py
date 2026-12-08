@@ -30,11 +30,28 @@ def read_db(db, sid=None):
         return conn.execute(query + " ORDER BY last_modified_time DESC, conversation_id").fetchall()
 
 
+SINCE = "_since"
+
+
 def read_marks(path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+
+
+def baseline(path):
+    """First run: results finished before Herdr started tracking are not news."""
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not path.exists():
+            write_marks(path, {SINCE: clock_ms()})
+    finally:
+        os.close(lock)
 
 
 def write_marks(path, marks):
@@ -65,7 +82,7 @@ def parent(row):
 def mark(db, path, action, sid, revision=None):
     if not isinstance(sid, str) or not ID.fullmatch(sid):
         raise ValueError()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    baseline(path)
     lock = os.open(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -79,14 +96,16 @@ def mark(db, path, action, sid, revision=None):
         marks = read_marks(path)
         item = marks.get(sid, {}).copy()
         now = clock_ms()
+        # Seen means seen up to the last change, even if the clocks disagree.
+        seen = max(now, stamp_ms(row["last_modified_time"]))
         if action == "close":
             item["closed"] = now
             if row["status"] == IDLE and not busy(row):
-                item["viewed"] = now
+                item["viewed"] = seen
         elif action == "open":
             item.pop("closed", None)
         else:  # view
-            item["viewed"] = now
+            item["viewed"] = seen
         if item:
             marks[sid] = item
         else:
@@ -133,7 +152,9 @@ def short(value):
 
 
 def snapshot(db, path, folders):
+    baseline(path)
     marks = read_marks(path)
+    since = marks.get(SINCE, 0) if isinstance(marks.get(SINCE), int) else 0
     rows = []
     for row in read_db(db):
         sid = row["conversation_id"]
@@ -146,7 +167,7 @@ def snapshot(db, path, folders):
         rows.append({
             "id": sid, "title": short(row["title"]) or short(row["preview"]) or "Antigravity",
             "folder": folder(row["workspace_uris"]), "parentID": parent(row), "archived": False,
-            "running": running, "unread": idle and updated > item.get("viewed", 0),
+            "running": running, "unread": idle and updated > max(item.get("viewed", 0), since),
             "closed": item.get("closed"), "outcome": "succeeded" if idle else None, "updated": updated,
         })
     paths = {}
@@ -175,6 +196,8 @@ def version(db, path):
 
 
 def follow(db, path, request, started):
+    if db.exists():
+        baseline(path)
     current = version(db, path)
     while current[0] is not None and current == request.get("state"):
         remaining = started + 15 - time.monotonic()
