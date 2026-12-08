@@ -5,6 +5,8 @@
 - Это native GPUI JavaScript, не DOM/Node/web UI. `herdr.d.ts` и `gpui-kit.d.ts`
   установленного приложения — источник API. Встроенные моды только читать.
 - Проверять активный layout/ссылки через `herdr-app status`; не затирать symlinks.
+- Вывод `scripts/update-layout` не обрезать (`| head`): по SIGPIPE скрипт
+  обрывается, и часть модов не перезагружается.
 - Не править `shared.json`, `view.json`, `layouts/.state/` руками.
 - Реестр `trin.projects` хранится в `herdr-core` каждой машины; `trin.projects.v1`
   — локальный кеш, его пишет только `trin-projects`. Мод согласует проекты со
