@@ -28,6 +28,7 @@ export function statusIndicator(t, status) {
   if (status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900).tooltip("В работе");
   if (status === "blocked") return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().tooltip("Нужно ваше действие").child("!");
   if (status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim).tooltip("Ожидает");
+  if (status === "failed") return div().size(7).mx(3).flex_none().rounded(4).bg(t.blocked).tooltip("Ошибка");
   return div().size(7).mx(3).flex_none().rounded(4).bg(status === "done" ? color : t.dim + "00")
     .when(status === "done", el => el.tooltip("Готово"));
 }
@@ -36,8 +37,7 @@ function activityBadges(t, info, address) {
   const badge = (icon, count, description) => h_flex().id(`agent-${address}-${icon}`).flex_none().h(LINE_HEIGHT).px(5).gap(4).items_center()
     .rounded(5).bg(t.raised).text_size(11.5).font_medium().text_color(t.muted)
     .opacity(info.stale ? 0.65 : 1)
-    .tooltip(description + (info.stale ? "\nLast known counts; refresh is paused or unavailable" : "")
-      + (info.pendingZero?.length ? "\nConfirming completion on the next refresh" : ""))
+    .tooltip(description + (info.stale ? "\nLast known counts; update unavailable" : ""))
     .child(svg(`mods/workspace-chrome/${icon === "subagents" ? "git-branch" : "terminal"}.svg`).size(12).flex_none().text_color(t.muted))
     .child(String(count));
   return h_flex().flex_none().gap(4).items_center()
@@ -49,10 +49,10 @@ export function modelDescription(meta) {
   if (!meta?.modelID) return null;
   return `${meta.providerID ?? "?"}/${meta.modelID}${meta.variant ? ` · ${meta.variant}` : ""}`
     + (meta.modelFromHistory ? "\nМодель последнего шага OpenCode; модель сессии не задана" : "")
-    + (meta.modelStale ? "\nПоследняя известная модель; обновление недоступно" : "");
+    + (meta.stale ? "\nПоследняя известная модель; обновление недоступно" : "");
 }
 
-export function sessionDetails(t, meta, activity, elapsed, address, background = false) {
+export function sessionDetails(t, meta, activity, elapsed, address) {
   const model = meta?.modelID;
   const modelTitle = modelDescription(meta) ?? "Model data unavailable";
   const timingTitle = "Accumulated session work time; runs continuously while status is Working"
@@ -67,10 +67,8 @@ export function sessionDetails(t, meta, activity, elapsed, address, background =
         .child(div().flex_none().max_w("100%").truncate().child(modelLabel(model)))
         .when(Boolean(meta?.variant), el => el.child(div().min_w(0).flex_shrink(1).overflow_hidden().whitespace_nowrap().text_color(t.ansi3).child(`@${meta.variant}`)))))
     .when(Boolean(activity), el => el.child(activityBadges(t, activity, address)))
-    .when(background, el => el.child(div().flex_none().child("В фоне")))
-    .when(!background, el => el
-      .child(div().id(`agent-${address}-context`).flex_none().text_color(t.ansi4).tooltip(contextTooltip(meta))
-        .child(formatTokens(meta?.contextTokens)))
-      .child(div().id(`agent-${address}-time`).flex_none().font_family("JetBrains Mono").text_color(t.muted).tooltip(timingTitle)
-        .child(elapsed == null ? "…" : formatActiveTime(elapsed))));
+    .child(div().id(`agent-${address}-context`).flex_none().text_color(t.ansi4).tooltip(contextTooltip(meta))
+      .child(formatTokens(meta?.contextTokens)))
+    .child(div().id(`agent-${address}-time`).flex_none().font_family("JetBrains Mono").text_color(t.muted).tooltip(timingTitle)
+      .child(elapsed == null ? "…" : formatActiveTime(elapsed)));
 }

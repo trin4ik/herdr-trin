@@ -1,4 +1,3 @@
-import { mirrorTabs, verifiedTitle } from "./projection.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, terminals, run, openOverlay, theme, window, shared, layout, settings, props, checking, nextCommand } from "herdr";
@@ -16,7 +15,6 @@ export default class Tabs extends View {
   init(_props, cx) {
     this.drag = null;
     this.widths = new Map();
-    this.restoreRequest = shared("trin.sessions.reveal")?.at;
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
     if (props()?.surface || checking()) return;
     cx.spawn(async () => {
@@ -34,13 +32,8 @@ export default class Tabs extends View {
 
   close() { this.drag = null; this.closed = true; }
 
-  mirrors(list) {
-    return mirrorTabs(list, panes(), new Map(terminals().map(t => [t.address, t])), shared("trin.sessions.titles") ?? {});
-  }
-
   visible(space) {
-    const mirrors = this.mirrors(spaces());
-    return (space?.tabs ?? []).filter(t => !t.settled && !mirrors.has(t.id));
+    return (space?.tabs ?? []).filter(t => !t.settled);
   }
 
   workspaceSpace(list, state) {
@@ -69,7 +62,7 @@ export default class Tabs extends View {
     const space = workspace?.active ? workspace : null;
     const tab = id ? (state ? space?.tabs : list.flatMap(s => s.tabs))?.find(t => t.id === id)
       : space?.tabs.find(t => t.active);
-    if (!tab || tab.settled || this.mirrors(list).has(tab.id)) return;
+    if (!tab || tab.settled) return;
     run(tab.status === "working" || tab.status === "blocked" ? "tab.settle" : "tab.close", { id: tab.id });
   }
 
@@ -120,7 +113,7 @@ export default class Tabs extends View {
     const current = this.visible({ tabs: all });
     if (current.map(t => t.id).join("|") === d.ids.join("|")) {
       if (!d.active) {
-        if (this.coveredTab === d.id) this.coveredTab = null;
+        this.coveredTab = null;
         run("tab.select", { id: d.id });
       }
       else if (d.to !== d.from) run("tab.move", { id: d.id, index: all.findIndex(t => t.id === d.ids[d.to]) + 1 });
@@ -173,30 +166,29 @@ export default class Tabs extends View {
     const space = this.workspaceSpace(spaces(), projects);
     const selected = projects?.projects?.find(p => p.id === projects.selected);
     const project = space && space.id !== selected?.space ? null : selected;
-    const ps = panes(), titles = shared("trin.sessions.titles") ?? {};
-    const live = new Map(terminals().map(terminal => [terminal.address, terminal]));
-    const mirrors = mirrorTabs(spaces(), ps, live, titles);
-    const shown = (space?.tabs ?? []).filter(tab => !tab.settled && !mirrors.has(tab.id));
-    const allHidden = Boolean(space?.tabs.length && !shown.length);
-    const current = space?.tabs.find(tab => tab.active)?.id;
-    if (this.coveredTab !== current) this.coveredTab = null;
-    // Only a deliberate settle remains covered after its native status changes.
-    // A mirror-only cover is derived anew and disappears with its proof.
-    if (allHidden && space.tabs.every(t => t.settled)) this.coveredTab = current;
-    const reveal = shared("trin.sessions.reveal");
-    if (reveal?.at !== this.restoreRequest) {
-      this.restoreRequest = reveal?.at;
-      if (!allHidden && reveal?.id === this.coveredTab) this.coveredTab = null;
+    const ps = panes(), titles = shared("trin.sessions.v2")?.byTerminal ?? {};
+    // Ignore a persisted/previous title as soon as the TUI changes its label,
+    // even if the Sessions view's deferred update has not run yet.
+    const labels = new Map();
+    for (const terminal of terminals()) {
+      const label = terminal.labels?.["opencode.session"];
+      if (!label || terminal.state !== "live") continue;
+      const programs = [terminal.foreground?.name, terminal.foreground?.argv?.[0], terminal.report?.app, terminal.status?.app];
+      if (programs.some(name => name?.split(/[\\/]/).at(-1) === "opencode")) labels.set(terminal.address, label);
     }
-    const mirrorActive = mirrors.has(current);
-    if (space?.active && mirrorActive && shown.length) {
-      const key = JSON.stringify([space.id, current, shown[0].id]);
-      if (this.repair !== key) run("tab.select", { id: shown[0].id });
-      this.repair = key;
-    } else this.repair = null;
-    const covered = Boolean(this.coveredTab) || allHidden || mirrorActive || Boolean(space && !space.active && projects);
+    const sessionTitle = p => {
+      const value = titles[p?.terminal];
+      return value && labels.get(p?.terminal) === value.sessionID ? value.title : null;
+    };
+    const shown = this.visible(space);
     const root = layout();
-    const bodyStack = find(root, "session-body"), want = covered ? "hidden-tabs-empty" : "work-body";
+    const bodyStack = find(root, "session-body"), current = space?.tabs.find(tab => tab.active);
+    // Native attention can un-settle a tab so its button comes back.
+    // Keep the terminal covered until the user selects it.
+    if (current?.settled) this.coveredTab = current.id;
+    else if (current?.id !== this.coveredTab || bodyStack?.active === "work-body") this.coveredTab = null;
+    const covered = Boolean(this.coveredTab || (space?.tabs.length && !shown.length) || (space && !space.active && projects));
+    const want = covered ? "hidden-tabs-empty" : "work-body";
     if (bodyStack && bodyStack.active !== want) run("layout.select", { stack: "session-body", child: want });
     this.widths ??= new Map();
     if (this.drag && (space?.id !== this.drag.space || shown.map(t => t.id).join("|") !== this.drag.ids.join("|"))) this.drag = null;
@@ -209,8 +201,7 @@ export default class Tabs extends View {
       const pane = tabPanes.find(p => p.focused) ?? tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
       const program = pane?.program;
       const title = (pane?.title ?? "").replace(/^(?:OC|OpenCode)\s*\|\s*/, "").trim();
-      const value = titles[pane?.terminal];
-      const name = (verifiedTitle(live.get(pane?.terminal), pane, value) && value.title)
+      const name = (sessionTitle(pane) || tabPanes.map(sessionTitle).find(Boolean))
         || (c.named ? c.name : title || program?.name || "Terminal");
       const running = c.status === "working" || c.status === "blocked";
       return h_flex().id(ghost ? "tab-drag-ghost" : `tab-${c.id}`).relative().h_full().min_w(110).px(14).gap(8).items_center().flex_none().text_size(13)
@@ -222,9 +213,8 @@ export default class Tabs extends View {
             // a title/agent-status update or an in-flight layout callback.
             if (!this.drag) this.widths.set(c.id, size.width);
           }))
-        .border_r(1).border_b(c.active ? 0 : 1).border_color(t.border)
-        .bg(c.active ? t.background : t.chrome).text_color(c.active ? t.foreground : t.muted)
-        .when(c.active, el => el.child(div().absolute().top(0).left(0).right(0).h(2).bg(t.accent)))
+        .bg(c.active ? t.selected : t.chrome).text_color(c.active ? t.foreground : t.muted)
+        .when(c.active, el => el.font_semibold())
         .hover(s => s.bg(c.active ? t.background : t.hover))
         .when(!ghost, el => el.on_mouse_down("left", (e, cx) => this.beginDrag(c, space, e, cx))
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.cancelDrag(cx); openOverlay({ mod: "trin-tab-menu", kind: "popup", width: 220, props: { target: { id: c.id, space: space.id, project: project?.id } } }); }))

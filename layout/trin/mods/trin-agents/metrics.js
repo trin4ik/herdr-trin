@@ -20,52 +20,36 @@ export function modelLabel(id) {
     .replace(/-/g, " ").replace(/\b(opus|sonnet|haiku|sol|fast|mini|nano|terra)\b/g, s => s[0].toUpperCase() + s.slice(1));
 }
 
-export function activeTime(meta, now) {
-  if (!meta || !meta.durationReady || meta.durationMs == null) return null;
-  const live = meta.durationRunning && !meta.stale && !meta.durationStale
-    ? Math.max(0, now - meta.durationAt) : 0;
-  return meta.durationMs + live;
-}
-
-// History seeds the total once. From then on Herdr's session status owns the
-// clock, not the presence of an open assistant step or freshness of SSE data.
-// In particular, a newer/lower API snapshot must never reset the live anchor.
+// History seeds the total once; the server's work status advances it between
+// updates. A title or terminal change does not affect the machine/session key.
 export class WorkingClock {
   constructor() {
     this.sessions = new Map();
   }
 
-  sync(agents, details, now) {
+  sync(rows, now) {
     const live = new Set();
-    for (const agent of agents) {
-      live.add(agent.address);
-      const meta = details(agent);
-      let state = this.sessions.get(agent.address);
-      // A rename temporarily hides title-matched API metadata. Keep a known
-      // identity through that gap; only a confirmed new session can replace it.
-      const different = state && (state.id
-        ? Boolean(meta?.sessionID && state.id !== meta.sessionID)
-        : state.title !== agent.title);
-      if (!state || different) {
-        state = { id: meta?.sessionID, title: agent.title, totalMs: 0,
-          at: now, working: false, seeded: false };
-        this.sessions.set(agent.address, state);
+    for (const row of rows) {
+      live.add(row.id);
+      const meta = row.metrics?.meta;
+      let state = this.sessions.get(row.id);
+      if (!state) {
+        state = { totalMs: 0, at: now, working: false, seeded: false };
+        this.sessions.set(row.id, state);
       }
       if (state.working) state.totalMs += Math.max(0, now - state.at);
       state.at = now;
-      state.working = agent.status === "working";
-      state.title = agent.title;
-      state.id ??= meta?.sessionID;
+      state.working = row.status === "working";
       if (!state.seeded && meta?.durationReady && Number.isFinite(meta.durationMs)) {
-        state.totalMs = Math.max(state.totalMs, activeTime(meta, now));
+        state.totalMs = Math.max(state.totalMs, meta.durationMs);
         state.seeded = true;
       }
     }
-    for (const address of this.sessions.keys()) if (!live.has(address)) this.sessions.delete(address);
+    for (const id of this.sessions.keys()) if (!live.has(id)) this.sessions.delete(id);
   }
 
-  value(address) {
-    const state = this.sessions.get(address);
+  value(id) {
+    const state = this.sessions.get(id);
     return state && (state.seeded || state.working || state.totalMs > 0) ? state.totalMs : null;
   }
 }

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -42,16 +41,14 @@ function fixture(mod, initial, platform = "macos") {
   const source = fs.readFileSync(new URL(`../mods/${mod}/main.js`, import.meta.url), "utf8")
     .replace(/^import .*;\n/gm, "").replace("export default class", "class");
   const name = mod === "trin-tabs" ? "Tabs" : "Spaces";
-  const context = { createHash,
+  const context = {
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
     spaces: () => list, panes: () => tabPanes, terminals: () => live, shared: key => sharedState[key], theme: () => ({}),
     window: () => ({ platform }), layout: () => structure, props: () => ({}), settings: () => ({ zoom: 1 }),
     run: (command, args) => commands.push({ command, args }),
     localStorage: { getItem: () => null, setItem() {} },
   };
-  const projection = fs.readFileSync(new URL("../mods/trin-tabs/projection.js", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
-  vm.runInNewContext(projection + "\n" + source + `\nthis.Panel = ${name};`, context);
+  vm.runInNewContext(source + `\nthis.Panel = ${name};`, context);
   const panel = new context.Panel();
   Object.assign(panel, { pressed: null, over: null, panels: {}, spaceAgents: new Map() });
   return { panel, commands, sharedState, setList: next => { list = next; },
@@ -142,7 +139,10 @@ test("hidden tabs do not appear in the strip or drag order, and the last hidden 
   list[0].tabs[0].settled = false;
   f.panel.render();
   assert.equal(f.commands.at(-1).args.child, "hidden-tabs-empty", "completion does not auto-view the result");
-  f.sharedState["trin.sessions.reveal"] = { id: "a", at: 1 };
+  f.setLayout({ id: "session-body", active: "work-body" });
+  f.panel.render();
+  assert.equal(f.panel.coveredTab, null);
+  f.setLayout({ id: "session-body", active: "hidden-tabs-empty" });
   f.panel.render();
   assert.equal(f.commands.at(-1).args.child, "work-body");
 });
@@ -222,95 +222,31 @@ test("each tab contains only title and close, including inactive and working tab
   const f = fixture("trin-tabs", [{ id: "space", active: true, tabs: [{ ...tab("a"), status: "working" }, tab("b")] }]);
   for (const id of ["a", "b"]) {
     const node = find(f.panel.render(), `tab-${id}`);
-    // Active top-edge highlight is decoration; no program logo or status spinner.
     assert.ok(find(node, `close-${id}`));
-    assert.equal(node.childNodes.length, id === "a" ? 3 : 2);
+    assert.equal(node.childNodes.length, 2);
   }
 });
 
-test("tabs display the verified OpenCode title even if named, and do not reuse another session's name", () => {
-  const initial = [{ id: "space", active: true, tabs: [tab("a")] }];
-  const f = fixture("trin-tabs", initial);
-  const report = { app: "opencode", state: "working", title: "Terminal name…" };
-  const terminal = { address: "t1", report, records: { ses_live: report } };
-  f.setTerminals([terminal], [{ tab: "a", terminal: "t1", title: "OC | Terminal name…" }]);
-  const name = () => find(f.panel.render(), "tab-a").childNodes[1].childNodes[0];
-  const setTitle = title => { f.sharedState["trin.sessions.titles"] = { t1: { sessionID: "ses_live", title } }; };
-  setTitle("Full server name");
-  assert.equal(name(), "Full server name");
-  setTitle("Renamed on the server");
-  assert.equal(name(), "Renamed on the server");
-  terminal.records = { ses_other: report };
-  assert.equal(name(), "Terminal name…");
-  terminal.records = { ses_live: report };
-  f.setList([{ ...initial[0], tabs: [{ ...tab("a"), named: true, name: "User alias" }] }]);
-  assert.equal(name(), "Renamed on the server");
-  terminal.records = {};
-  terminal.report = { app: "opencode", state: "idle" };
-  Object.assign(f.sharedState["trin.sessions.titles"].t1, { pid: 12, created: 34, caption: "OC | Terminal name…" });
-  terminal.pid = 12;
-  terminal.created_ms = 34;
-  assert.equal(name(), "Renamed on the server");
-  terminal.pid = 13;
-  assert.equal(name(), "User alias");
+test("tabs follow the current label's title without changing native names or hiding duplicate tabs", () => {
+  const f = fixture("trin-tabs", [{ id: "space", active: true, tabs: [{ ...tab("a"), named: true, name: "User alias" }, tab("b")] }]);
+  const make = address => ({ address, state: "live", foreground: { name: "opencode" }, labels: { "opencode.session": "ses_live" } });
+  const a = make("t1"), b = make("t2");
+  f.setTerminals([a, b], [{ tab: "a", terminal: "t1" }, { tab: "b", terminal: "t2", title: "OC | Other caption" }]);
+  const name = id => find(f.panel.render(), `tab-${id}`).childNodes[0].childNodes[0];
+  const value = { machine: null, sessionID: "ses_live", title: "Full server name" };
+  f.sharedState["trin.sessions.v2"] = { byTerminal: { t1: value, t2: value } };
+  assert.equal(name("a"), "Full server name");
+  assert.equal(name("b"), "Full server name");
+  value.title = "Renamed on the server";
+  assert.equal(name("a"), value.title);
+  a.foreground.name = "zsh";
+  assert.equal(name("a"), "User alias");
+  a.foreground.name = "opencode";
+  a.labels["opencode.session"] = "ses_other";
+  assert.equal(name("a"), "User alias");
+  b.labels = {};
+  assert.equal(name("b"), "Other caption");
   assert.deepEqual(f.commands, []);
-});
-
-test("a display-only rename follows the same terminal and caption without a session report", () => {
-  const f = fixture("trin-tabs", [{ id: "space", active: true, tabs: [{ ...tab("a"), name: "Alias", named: true }] }]);
-  const terminal = { address: "t1", pid: 12, created_ms: 34, report: { app: "opencode", state: "idle" } };
-  const pane = { tab: "a", terminal: "t1", title: "OC | Previous title" };
-  f.setTerminals([terminal], [pane]);
-  const name = () => find(f.panel.render(), "tab-a").childNodes[1].childNodes[0];
-  const info = { sessionID: "ses_display", pid: 12, created: 34, caption: pane.title,
-    title: "Renamed on the server", presentationOnly: true };
-  f.sharedState["trin.sessions.titles"] = { t1: info };
-  assert.equal(name(), info.title);
-  pane.title = "OC | Another session";
-  assert.equal(name(), "Alias");
-  pane.title = info.caption;
-  terminal.created_ms++;
-  assert.equal(name(), "Alias");
-});
-
-test("only a verified explicit launch may suppress a working client with no native records", () => {
-  const list = [{ id: "home", tabs: [{ ...tab("a"), panes: 1 }] },
-    { id: "other", active: true, tabs: [{ ...tab("b"), panes: 1 }, tab("c")] }];
-  const f = fixture("trin-tabs", list), sid = "ses_specific";
-  const args = ["opencode", "--server", "http://fixture.invalid", "--session", sid];
-  const argsKey = createHash("sha256").update(JSON.stringify(args)).digest("hex");
-  const make = (address, pid) => ({ address, foreground: { pid, argv: [...args] }, created_ms: pid,
-    report: { app: "opencode", state: "working" } });
-  const ts = [make("t1", 1), make("t2", 2)];
-  f.setTerminals(ts, ts.map((t, i) => ({ terminal: t.address, tab: i ? "b" : "a", title: "caption", status: "working" })));
-  const titles = f.sharedState["trin.sessions.titles"] = Object.fromEntries(ts.map(t => [t.address, {
-    pid: t.foreground.pid, created: t.created_ms, caption: "caption", sessionID: sid, resumeProof: true, argsKey }]));
-  titles.t2.mirrorOf = { terminal: "t1", tab: "a", space: "home", sourceTab: "b", sourceSpace: "other" };
-  const visible = () => Boolean(find(f.panel.render(), "tab-b"));
-  assert.equal(visible(), false); titles.t1.resumeProof = false; assert.equal(visible(), true); titles.t1.resumeProof = true;
-  ts[1].foreground.argv[2] += "/changed"; assert.equal(visible(), true);
-  ts[1].foreground.argv = ["opencode", "--auto"];
-  titles.t2.argsKey = createHash("sha256").update(JSON.stringify(ts[1].foreground.argv)).digest("hex");
-  assert.equal(visible(), true, "same process, title, verified service and generic argv do not prove a session");
-});
-
-test("mirror-only cover releases the surviving active tab when its home disappears", () => {
-  const other = { id: "other", active: true, tabs: [{ ...tab("b"), active: true, panes: 1 }] };
-  const home = { id: "home", tabs: [{ ...tab("a"), panes: 1 }] };
-  const f = fixture("trin-tabs", [other, home]), sid = "ses_pair";
-  const report = { app: "opencode", state: "working", title: "Portal" };
-  const terms = [1, 2].map(pid => ({ address: `t${pid}`, pid, created_ms: pid, report, records: { [sid]: report } }));
-  const ps = terms.map((t, i) => ({ terminal: t.address, tab: i ? "b" : "a", pane: `p${i}`, title: "Portal" }));
-  f.setTerminals(terms, ps);
-  const argsKey = createHash("sha256").update("null").digest("hex");
-  const titles = f.sharedState["trin.sessions.titles"] = Object.fromEntries(terms.map(t => [t.address, {
-    sessionID: sid, pid: t.pid, created: t.pid, caption: "Portal", argsKey }]));
-  titles.t2.mirrorOf = { sourceTab: "b", sourceSpace: "other", tab: "a", space: "home", terminal: "t1" };
-  f.setLayout({ id: "session-body", active: "work-body" }); assert.ok(!find(f.panel.render(), "tab-b"));
-  assert.equal(f.commands.at(-1).args.child, "hidden-tabs-empty");
-  f.setLayout({ id: "session-body", active: "hidden-tabs-empty" });
-  f.setList([other]); f.setTerminals([terms[1]], [ps[1]]);
-  assert.ok(find(f.panel.render(), "tab-b")); assert.equal(f.commands.at(-1).args.child, "work-body");
 });
 
 test("OpenCode button uses the same project-root action as Command-T", () => {

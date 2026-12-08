@@ -1,50 +1,100 @@
-"""Bounded OpenCode SSE -> Herdr exec bridge, local or exec(on=machine).
+"""Bounded OpenCode SSE/read-model bridge; run via Herdr exec on the owning machine."""
 
-No daemon, ports, registration files, or credentials leave the owning machine.
-The caller injects activity.py as trin_activity so remote installation is not
-needed. Subscribe BEFORE reconciliation to close the snapshot/subscribe race.
-Herdr buffers exec output and limits calls to 30s; yield on a meaningful event
-or after 18s, then reconnect with a fresh snapshot. Whole call budget is 24s.
-"""
-
+import base64
 from contextlib import contextmanager
-import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
-import socket
-import select
+import math
+import os
+from pathlib import Path
+import re
 import sys
 import time
-import urllib.parse
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlsplit
+import urllib.request
+import zlib
 
-from trin_activity import API, Unavailable, collect_panel
 
-
-EVENTS = {
-    "session.created", "session.deleted", "session.forked", "session.renamed", "session.archived", "session.unarchived",
-    "session.model.selected", "session.agent.selected", "session.metadata.updated",
-    "session.moved", "session.status", "session.idle",
-    "session.execution.started", "session.execution.succeeded",
+DAY = 86_400_000
+PAGE_SIZE = 50
+SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]+")
+METRIC_EVENTS = {
+    "session.usage.updated", "session.step.started", "session.step.ended", "session.step.failed",
+    "session.compaction.ended", "session.revert.staged", "session.revert.cleared",
+    "session.revert.committed", "session.model.selected",
+}
+SESSION_EVENTS = {
+    "session.created", "session.forked", "session.deleted", "session.renamed", "session.moved",
+    "session.archived", "session.unarchived", "session.metadata.updated", "session.viewed",
+    "session.status", "session.idle", "session.execution.started", "session.execution.succeeded",
     "session.execution.failed", "session.execution.interrupted",
-    "session.step.started", "session.step.ended", "session.step.failed",
-    "session.usage.updated", "session.compaction.started", "session.compaction.ended", "session.compaction.failed",
-    "session.revert.staged", "session.revert.cleared", "session.revert.committed",
-    "session.shell.started", "session.shell.ended",
-    "shell.created", "shell.exited", "shell.deleted", "location.shutdown",
-    "model.updated", "provider.updated", "config.updated", "models-dev.refreshed",
 }
-DISCOVERY_EVENTS = {
-    "session.created", "session.execution.started", "session.execution.succeeded", "session.execution.failed",
-    "session.execution.interrupted", "session.status", "session.idle", "session.deleted",
-    "session.archived", "session.unarchived", "session.renamed", "session.moved",
-    "session.model.selected", "session.step.started", "location.shutdown",
+SHELL_EVENTS = {
+    "shell.created", "shell.exited", "shell.deleted", "session.shell.started",
+    "session.shell.ended", "location.shutdown",
 }
-ARCHIVE_EVENTS = {"session.step.ended", "session.usage.updated", "session.compaction.ended", "session.revert.committed"}
+MODEL_EVENTS = {"model.updated", "provider.updated", "config.updated", "models-dev.refreshed"}
+
+
+class Unavailable(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class API:
+    def __init__(self, deadline):
+        state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+        info = json.loads((state / "opencode/service.json").read_text())
+        self.url = info["url"].rstrip("/")
+        self.parsed = urlsplit(self.url)
+        if (self.parsed.scheme not in ("http", "https") or not self.parsed.hostname
+                or self.parsed.username or self.parsed.password or self.parsed.query or self.parsed.fragment):
+            raise Unavailable()
+        self.headers = {"Accept": "application/json"}
+        if "password" in info:
+            token = base64.b64encode(("opencode:" + info["password"]).encode()).decode()
+            self.headers["Authorization"] = "Basic " + token
+        # Credentials are used only on the registered machine, without proxies or redirects.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.deadline = deadline
+        health = self.get("/api/info")
+        if health.get("pid") != info["pid"]:
+            raise Unavailable()
+        self.identity = digest([self.url, health["pid"]])
+
+    def request(self, path, *, payload=None, **query):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable()
+        url = self.url + path + ("?" + urlencode(query) if query else "")
+        headers = self.headers.copy()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, headers=headers, method="GET" if payload is None else "PATCH",
+                                         data=None if payload is None else json.dumps(payload).encode())
+        with self.opener.open(request, timeout=min(2, remaining)) as response:
+            data = response.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                raise Unavailable()
+            return json.loads(data) if data else None
+
+    def get(self, path, **query):
+        return self.request(path, **query)
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class SSE:
-    """Incremental SSE framing, including fragmented UTF-8 and multiline data."""
+    """Incremental framing, including fragmented UTF-8 and multiline data."""
     def __init__(self):
         self.buffer = b""
         self.data = []
@@ -60,14 +110,11 @@ class SSE:
             line = line.rstrip(b"\r")
             if not line:
                 if self.data:
-                    try:
-                        item = json.loads(b"\n".join(self.data))
-                        if isinstance(item, str):
-                            item = json.loads(item)
-                        if isinstance(item, dict):
-                            events.append(item)
-                    except (ValueError, UnicodeError):
-                        raise Unavailable() from None
+                    item = json.loads(b"\n".join(self.data))
+                    if isinstance(item, str):
+                        item = json.loads(item)
+                    if isinstance(item, dict):
+                        events.append(item)
                 self.data, self.size = [], 0
             elif line.startswith(b"data:"):
                 value = line[5:].removeprefix(b" ")
@@ -76,192 +123,433 @@ class SSE:
         return events
 
 
-def fingerprint(snapshot, background=(), archive_available=None):
-    """Clock advancement alone is NOT a data change (avoids a busy loop)."""
-    stable = copy.deepcopy(snapshot)
-    for info in stable.values():
-        meta = info.get("meta") or {}
-        meta.pop("metricsCache", None)
-        meta.pop("durationAt", None)
-        if meta.get("durationRunning"):
-            meta.pop("durationMs", None)
-    rows = copy.deepcopy(background)
-    for row in rows:
-        row.pop("archiveAgeMs", None)
-        meta = row.get("meta") or {}
-        meta.pop("durationAt", None)
-        if meta.get("durationRunning"):
-            meta.pop("durationMs", None)
-    return hashlib.sha256(json.dumps([stable, rows, archive_available], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
 @contextmanager
 def subscribe(api):
-    url = urllib.parse.urlsplit(api.url)
+    url = api.parsed
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = cls(url.hostname, url.port, timeout=2)
     try:
-        path = url.path.rstrip("/") + "/api/event"
-        if types := getattr(api, "event_types", None):
-            path += "?" + urllib.parse.urlencode({"types": sorted(types)}, doseq=True)
-        connection.request("GET", path, headers={**api.headers, "Accept": "text/event-stream"})
+        connection.request("GET", url.path.rstrip("/") + "/api/event",
+                           headers={**api.headers, "Accept": "text/event-stream"})
         sock = connection.sock
         response = connection.getresponse()
-        if response.status != 200 or "text/event-stream" not in response.getheader("Content-Type", ""):
+        if sock is None or response.status != 200 or "text/event-stream" not in response.getheader("Content-Type", ""):
             raise Unavailable()
         yield response, sock
     finally:
         connection.close()
 
 
-def packet(snapshot, key, connected, reason, now=None, *, background=None, archive_available=None):
-    """Send a duration, not a remote wall clock, to avoid machine clock skew."""
-    now = int(time.time() * 1000) if now is None else now
-    snapshot = copy.deepcopy(snapshot)
-    background = copy.deepcopy(background)
-    for info in snapshot.values():
-        info["eventBridge"] = connected
-    for info in [*snapshot.values(), *(background or [])]:
-        meta = info.get("meta") or {}
-        if meta.get("durationRunning") and meta.get("durationMs") is not None:
-            meta["durationMs"] += max(0, now - meta["durationAt"])
-            meta["durationAt"] = 0  # replaced with the receiving client's clock
-    return {"snapshot": snapshot, "background": background, "key": key,
-            "connected": connected, "reason": reason, "archiveAvailable": archive_available}
-
-
-def invalidations(events):
-    # Never retain text deltas, prompts, or arbitrary event bodies in a batch.
-    result = []
+def invalidations(events, work_ids):
+    # Keep only routing fields. Never return raw event bodies to Herdr.
+    result = set()
     for event in events:
-        if event.get("type") not in EVENTS and not event.get("type", "").startswith(("shell.", "session.shell.", "location.")):
-            continue
+        kind = event.get("type")
         data = event.get("data") or event.get("properties") or {}
-        sid = data.get("sessionID") if isinstance(data, dict) else None
-        result.append({"type": event["type"], "data": {"sessionID": sid}})
+        sid = data.get("sessionID")
+        if kind in SESSION_EVENTS or (kind in METRIC_EVENTS and (sid in work_ids or sid is None)):
+            result.add((kind, sid))
+        elif work_ids and kind in SHELL_EVENTS | MODEL_EVENTS:
+            result.add((kind, None))
     return result
 
 
-def follow(api, targets, previous=None, budget=24, include_archived=False):
-    targets = copy.deepcopy(targets)
-    started = time.monotonic()
-    deadline, listen_end = started + budget, started + min(18, budget - 4)
-    api.deadline = min(deadline, started + 12)
-    api.event_types = None if targets else DISCOVERY_EVENTS | (ARCHIVE_EVENTS if include_archived else set())
-    def result(snapshot, background, key, reason):
-        return packet(snapshot, key, True, reason, background=background,
-                      archive_available=getattr(api, "archive_available", None))
+def wait_events(response, sock, end, work_ids):
+    parser, events = SSE(), set()
+    while (remaining := end - time.monotonic()) > 0:
+        sock.settimeout(remaining)
+        try:
+            chunk = response.read1(65536)
+        except TimeoutError:
+            break
+        if not chunk:
+            raise Unavailable()
+        observed = invalidations(parser.feed(chunk), work_ids)
+        if observed and not events:
+            # Coalesce a burst and let the read model apply the event before GET.
+            end = min(end, time.monotonic() + 0.15)
+        events.update(observed)
+        if len(events) >= 1024:
+            return {("session.usage.updated", None), ("location.shutdown", None), ("provider.updated", None)}
+    return events
 
-    with subscribe(api) as (response, sock):
-        snapshot, background = collect_panel(api, targets, include_archived)
-        key = fingerprint(snapshot, background, getattr(api, "archive_available", None))
-        # Initial state, reconciliation across a reconnect gap, and bounded
-        # history bootstrap are delivered without waiting for another event.
-        # A not-yet-identifiable session is NOT a disconnected event stream.
-        # Keep listening for its creation/model/title updates; fingerprinting
-        # prevents unchanged lookup errors from causing a reconnect busy loop.
-        if key != previous:
-            return result(snapshot, background, key, "reconcile")
-        parser = SSE()
-        while time.monotonic() < listen_end:
-            sock.settimeout(max(0.01, listen_end - time.monotonic()))
-            try:
-                chunk = response.read1(65536)
-            except (TimeoutError, socket.timeout):
-                return result(snapshot, background, key, "renew")
-            if not chunk:
-                raise Unavailable()
-            current_events = invalidations(parser.feed(chunk))
-            if not current_events:
+
+def pages(api, path, **query):
+    cursor = None
+    for _ in range(100):
+        page = api.get(path, limit=PAGE_SIZE, **({"cursor": cursor} if cursor else query))
+        yield from page["data"]
+        next_cursor = (page.get("cursor") or {}).get("next")
+        if not next_cursor:
+            return
+        if next_cursor == cursor:
+            raise Unavailable()
+        cursor = next_cursor
+    raise Unavailable()
+
+
+def session_path(sid):
+    if not SESSION_ID.fullmatch(sid):
+        raise Unavailable()
+    return "/api/session/" + sid
+
+
+def category(session):
+    if session["time"].get("archived") is not None:
+        return None
+    tag = (session.get("metadata") or {}).get("herdr")
+    if isinstance(tag, dict) and tag.get("owner") == session["id"]:
+        value = tag.get("category")
+        if isinstance(value, str) and value.strip():
+            return value
+    return None if session.get("parentID") else "work"
+
+
+def move_session(api, sid, target):
+    if target not in ("work", "background"):
+        raise Unavailable()
+    path = session_path(sid)
+    session = api.get(path)["data"]
+    if category(session) is None:
+        raise Unavailable()
+    metadata = dict(session.get("metadata") or {})
+    old = metadata.get("herdr")
+    # The update endpoint takes the complete metadata record; preserve all its keys.
+    # A copied Herdr annotation belongs to the parent, so do not extend it.
+    owned = old if isinstance(old, dict) and old.get("owner") == sid else {}
+    metadata["herdr"] = {**owned, "owner": sid, "category": target}
+    api.request(path, payload={"metadata": metadata})
+
+
+def read_sessions(api, attached, now):
+    active = {sid for sid, value in api.get("/api/session/active")["data"].items()
+              if value.get("type") == "running"}
+    sessions = {}
+    for session in pages(api, "/api/session", order="desc"):
+        # The server orders by time.updated. Older active/attached sessions
+        # enter by explicit ID below, so an idle historic tail is never scanned.
+        if session["time"]["updated"] < now - DAY:
+            break
+        sessions[session["id"]] = session
+    for sid in sorted((active | attached) - sessions.keys()):
+        find_session(api, sessions, sid)
+    return sessions, active
+
+
+def find_session(api, sessions, sid):
+    if sid not in sessions:
+        try:
+            sessions[sid] = api.get(session_path(sid))["data"]
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            sessions[sid] = None
+    return sessions[sid]
+
+
+def short(value, length=256):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value).strip()[:length] if isinstance(value, str) else None
+
+
+def model_of(value):
+    return {k: short(v, 128) for k, v in (value or {}).items() if k in ("id", "providerID", "variant")}
+
+
+def usage_of(tokens):
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache") or {}
+    values = {"input": tokens.get("input"), "output": tokens.get("output"), "reasoning": tokens.get("reasoning"),
+              "cacheRead": cache.get("read"), "cacheWrite": cache.get("write")}
+    return values if all(isinstance(n, (int, float)) and math.isfinite(n) and n >= 0 for n in values.values()) else None
+
+
+def context(api, path, session, limits):
+    model = model_of(session.get("model"))
+    latest, current = {}, {}
+    tokens = None
+    boundary = (session.get("revert") or {}).get("messageID")
+    # Read only the latest few messages (including open assistant steps).
+    # Compaction resets context; staged revert skips newer messages.
+    cursor = None
+    done = False
+    for _ in range(4):
+        query = {"cursor": cursor} if cursor else {"order": "desc"}
+        page = api.get(path, limit=8, **query)
+        for message in page["data"]:
+            if boundary:
+                if message["id"] == boundary:
+                    boundary = None
                 continue
-            # Allow the corresponding read-model projection to commit, and
-            # coalesce events emitted by the same step. Text deltas never query.
-            # The buffered exec cannot publish a stream. Batch for two seconds:
-            # at most ~one rebuild/sec including the next reconnect snapshot.
-            # Drain the accumulated events BEFORE collecting, not one rebuild
-            # per socket chunk. read1 returns buffered data without waiting.
-            events = []
-            batch_end = min(time.monotonic() + (2 if targets else 0.2), listen_end)
-            # The first chunk is also part of this batch (including shell events).
-            # See below: the parsed events are retained, not raw event payloads.
-            events.extend(current_events)
-            while time.monotonic() < batch_end:
-                # A socket timeout poisons HTTPResponse's buffered reader. Wait
-                # for readiness instead so an unchanged batch can keep listening.
-                if not select.select([sock], [], [], max(0, batch_end - time.monotonic()))[0]:
+            if message["type"] == "assistant":
+                latest = latest or model_of(message.get("model"))
+                if tokens := usage_of(message.get("tokens")):
+                    current = model_of(message.get("model"))
+                    done = True
                     break
-                sock.settimeout(max(0.01, listen_end - time.monotonic()))
-                chunk = response.read1(65536)
-                if not chunk:
-                    raise Unavailable()
-                events.extend(invalidations(parser.feed(chunk)))
-                if len(events) > 4096:
-                    # Only invalidation categories/IDs are needed; bound memory.
-                    events = [{"type": "location.shutdown"}, {"type": "session.usage.updated"}]
-            for target in targets:
-                meta = (snapshot.get(target["address"], {}).get("meta") or {})
-                for name in ("durationState", "metricsCache"):
-                    if name in meta:
-                        target[name] = meta[name]
-            if any(e.get("type", "").startswith(("shell.", "session.shell.", "location."))
-                   or e.get("type") in ("session.deleted", "session.moved") for e in events):
-                api.shell_cache = None
-            # A usage/step/compaction update can precede session.time.updated.
-            # Missing event IDs conservatively invalidate every metrics cache.
-            api.dirty_sessions = set()
-            for event in events:
-                kind = event.get("type", "")
-                if kind.startswith(("session.usage.", "session.step.", "session.compaction.", "session.revert.")):
-                    data = event.get("data") or event.get("properties") or {}
-                    sid = data.get("sessionID") if isinstance(data, dict) else None
-                    if sid:
-                        api.dirty_sessions.add(sid)
-                    else:
-                        api.dirty_sessions.update(getattr(api, "archive_metrics_cache", {}))
-                        for target in targets:
-                            target.pop("metricsCache", None)
-            api.deadline = deadline
-            snapshot, background = collect_panel(api, targets, include_archived)
-            next_key = fingerprint(snapshot, background, getattr(api, "archive_available", None))
-            api.dirty_sessions = set()
-            if next_key != key:
-                return result(snapshot, background, next_key, "event")
-        return result(snapshot, background, key, "renew")
+            if message["type"] == "compaction" and message.get("status") == "completed":
+                done = True
+                break
+        cursor = (page.get("cursor") or {}).get("next")
+        if done or not cursor:
+            break
+    if not (latest or model) and not session.get("revert"):
+        steps = api.get(path, type="assistant", limit=1, order="desc")["data"]
+        latest = model_of(steps[0].get("model")) if steps else {}
+    display = model or latest
+    current = current or display
+    directory = session["location"].get("directory")
+    limit = None
+    if current.get("id"):
+        if directory not in limits:
+            query = {"location[directory]": directory} if directory else {}
+            try:
+                models = api.get("/api/model", **query)["data"]
+                limits[directory] = {(m.get("providerID"), m.get("id")): (m.get("limit") or {}).get("context") for m in models}
+            except (OSError, Unavailable):
+                limits[directory] = {}
+        limit = limits[directory].get((current.get("providerID"), current.get("id")))
+    return {"modelID": display.get("id"), "providerID": display.get("providerID"), "variant": display.get("variant"),
+            "modelFromHistory": not model and bool(latest), "contextTokens": sum(tokens.values()) if tokens else None,
+            "contextModelID": current.get("id"), "contextProviderID": current.get("providerID"), "contextLimit": limit}
+
+
+def advance_duration(api, path, previous):
+    # The cursor advances across history once; only unfinished messages can
+    # change behind it. An empty tail keeps the last nonempty cursor.
+    state = {**previous, "open": dict(previous.get("open", {}))}
+    state.setdefault("total", 0)
+    state.setdefault("id", "")
+
+    def account(message):
+        stamp = message.get("time") or {}
+        start, end = stamp.get("created"), stamp.get("completed")
+        if not isinstance(start, (int, float)):
+            return
+        if isinstance(end, (int, float)):
+            state["total"] += max(0, end - start)
+            state["open"].pop(message["id"], None)
+        else:
+            state["open"][message["id"]] = start
+
+    for mid in state["open"].copy():
+        account(api.get(path + "/" + quote(mid, safe=""))["data"])
+    query = {"cursor": state["cursor"]} if state.get("cursor") else {"order": "asc"}
+    page = api.get(path, limit=PAGE_SIZE, type="assistant", **query)
+    for message in page["data"]:
+        if message["type"] == "assistant" and message["id"] > state["id"]:
+            account(message)
+            state["id"] = message["id"]
+    cursor = (page.get("cursor") or {}).get("next")
+    state["cursor"] = cursor or state.get("cursor")
+    state["ready"] = len(page["data"]) < PAGE_SIZE or not cursor
+    state["open"] = dict(list(state["open"].items())[-4:])
+    return state
+
+
+def update_metrics(api, work, active, cache, events, now):
+    dirty = {sid for kind, sid in events if kind in METRIC_EVENTS}
+    all_models = any(kind in MODEL_EVENTS for kind, _ in events)
+    limits = {}
+    result = {}
+    for sid, session in work.items():
+        old = cache.get(sid, {})
+        stamp = session["time"]
+        version = digest([session.get("model"), session.get("tokens"), session.get("revert"), stamp.get("idle"),
+                          stamp.get("busy"), sid in active])
+        if version != old.get("version") or sid in dirty or None in dirty or all_models:
+            old = {**old, "version": version, "dirty": True}
+        result[sid] = old
+
+    wanted = [sid for sid in work if result[sid].get("dirty") or not result[sid].get("duration", {}).get("ready")]
+    wanted.sort(key=lambda sid: (result[sid].get("attempt", 0), sid not in active))
+    for sid in wanted[:8]:
+        if time.monotonic() >= api.deadline - 0.1:
+            break
+        item = result[sid]
+        item["attempt"] = now
+        path = session_path(sid) + "/message"
+        try:
+            if item.get("dirty"):
+                item["context"] = context(api, path, work[sid], limits)
+            item["duration"] = advance_duration(api, path, item.get("duration", {}))
+            item["dirty"] = False
+        except (OSError, ValueError, KeyError, Unavailable):
+            # A single slow history must not block the authoritative status list.
+            pass
+    return result
+
+
+def shells_for_work(api, cache, events, now):
+    if cache and now - cache["at"] < 60000 and not any(kind in SHELL_EVENTS for kind, _ in events):
+        return cache
+    try:
+        directories = sorted({location["directory"] for location in api.get("/api/debug/location")})
+        if len(directories) > 64:
+            raise Unavailable()
+        def at(directory):
+            return api.get("/api/shell", **{"location[directory]": directory})["data"]
+        items = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for batch in pool.map(at, directories):
+                for shell in batch:
+                    sid = (shell.get("metadata") or {}).get("sessionID")
+                    if shell.get("status") == "running" and isinstance(sid, str) and SESSION_ID.fullmatch(sid):
+                        command = (shell.get("command") or "").strip()
+                        match = re.match(r"([A-Za-z0-9_./+-]+)(?:\s|$)", command)
+                        items[shell["id"]] = {"sessionID": sid, "program": Path(match[1]).name[:40] if match else "shell",
+                                              "pid": shell.get("pid")}
+        if len(items) > 512:
+            raise Unavailable()
+        return {"at": now, "items": list(items.values())}
+    except (OSError, ValueError, KeyError, Unavailable):
+        return {**(cache or {"at": 0, "items": []}), "stale": True}
+
+
+def counts(api, work, sessions, active, shells):
+    result = {sid: {"subagents": 0, "subagentsDirect": 0, "subagentDetails": [],
+                    "shells": 0, "shellsOwn": 0, "shellDetails": [], "stale": bool(shells.get("stale"))}
+              for sid in work}
+    if not work:
+        return result
+
+    def ancestors(sid):
+        visited = set()
+        while sid and sid not in visited and len(visited) < 32:
+            visited.add(sid)
+            try:
+                session = find_session(api, sessions, sid)
+            except (OSError, Unavailable):
+                break
+            if not session:
+                break
+            yield session
+            sid = session.get("parentID")
+
+    for sid in sorted(active):
+        chain = ancestors(sid)
+        child = next(chain, None)
+        for ancestor in chain:
+            if item := result.get(ancestor["id"]):
+                nested = child.get("parentID") != ancestor["id"]
+                item["subagents"] += 1
+                item["subagentsDirect"] += int(not nested)
+                if len(item["subagentDetails"]) < 8:
+                    model, usage = model_of(child.get("model")), usage_of(child.get("tokens"))
+                    item["subagentDetails"].append({"title": short(child.get("title")), "nested": nested,
+                        "modelID": model.get("id"), "variant": model.get("variant"),
+                        "totalTokens": sum(usage.values()) if usage else None})
+    for shell in shells["items"]:
+        sid = shell["sessionID"]
+        owner = sessions.get(sid)
+        for ancestor in ancestors(sid):
+            owner = owner or ancestor
+            if item := result.get(ancestor["id"]):
+                inherited = sid != ancestor["id"]
+                item["shells"] += 1
+                item["shellsOwn"] += int(not inherited)
+                if len(item["shellDetails"]) < 8:
+                    item["shellDetails"].append({"program": shell["program"], "pid": shell["pid"],
+                        "ownerTitle": short(owner.get("title")), "inherited": inherited, "ownerActive": sid in active})
+    for item in result.values():
+        item["subagentsNested"] = item["subagents"] - item["subagentsDirect"]
+        item["shellsInherited"] = item["shells"] - item["shellsOwn"]
+    return result
+
+
+def snapshot(api, attached, previous, events, now):
+    end = api.deadline
+    sessions, active = read_sessions(api, attached, now)
+    visible = {sid: s for sid, s in sessions.items() if s and category(s)}
+    work = {sid: s for sid, s in visible.items() if category(s) == "work"}
+    api.deadline = min(end, time.monotonic() + 1)
+    shells = shells_for_work(api, previous.get("shells"), events, now) if work else {"items": []}
+    activity = counts(api, work, sessions, active, shells)
+    api.deadline = end
+    cache = update_metrics(api, work, active, previous.get("metrics", {}), events, now)
+    rows = []
+    for sid, session in sessions.items():
+        if not session or (sid not in visible and sid not in attached):
+            continue
+        row = {key: session[key] for key in ("id", "parentID", "outcome") if key in session}
+        row.update(title=short(session.get("title")), running=sid in active,
+                   time={k: v for k, v in session["time"].items() if k in ("created", "updated", "idle", "viewed", "archived")},
+                   location={"directory": session["location"].get("directory")})
+        tag = category(session)
+        if tag:
+            row["metadata"] = {"herdr": {"category": tag, "owner": sid}}
+        if sid in work:
+            saved = cache[sid]
+            duration = saved.get("duration", {})
+            usage = usage_of(session.get("tokens"))
+            live_start = duration.get("open", {}).get(duration.get("id")) if sid in active else None
+            model = model_of(session.get("model"))
+            meta = saved.get("context") or {"modelID": model.get("id"), "providerID": model.get("providerID"),
+                                            "variant": model.get("variant")}
+            row["metrics"] = {"activity": activity[sid], "meta": {
+                **meta, "usage": usage, "totalTokens": sum(usage.values()) if usage else None,
+                "durationReady": bool(duration.get("ready")),
+                "durationMs": duration.get("total", 0) + (max(0, now - live_start) if live_start is not None else 0),
+                "stale": bool(saved.get("dirty")),
+            }}
+        rows.append(row)
+    return rows, {"metrics": cache, "shells": shells if work else None}
+
+
+def follow(api, request, started):
+    previous = request.get("state") or {}
+    same_service = previous.get("identity") == api.identity
+    attached = set(request.get("attached", []))
+    work_ids = set(previous.get("metrics", {}))
+    events = set()
+    with subscribe(api) as (response, sock):
+        if same_service and previous.get("attached") == sorted(attached):
+            events = wait_events(response, sock, started + 15, work_ids)
+        rows, state = snapshot(api, attached, previous if same_service else {}, events, int(time.time() * 1000))
+    return {"ok": True, "sessions": rows, "state": {**state, "identity": api.identity, "attached": sorted(attached)}}
+
+
+def pack_state(state):
+    # exec has an aggregate OS argument limit as well as a per-string limit.
+    # Keep recent metric checkpoints first when an unusually busy host hits it.
+    while True:
+        buffer = json.dumps(state, separators=(",", ":")).encode()
+        compressed = zlib.compress(buffer)
+        if len(compressed) <= 60_000 and len(buffer) <= 2_000_000:
+            return base64.b64encode(compressed).decode()
+        cache = state["metrics"]
+        if not cache:
+            return None
+        batch = sorted(cache, key=lambda sid: cache[sid].get("attempt", 0))[:max(1, len(cache) // 4)]
+        for sid in batch:
+            del cache[sid]
+
+
+def unpack_state(encoded):
+    inflater = zlib.decompressobj()
+    data = inflater.decompress(base64.b64decode(encoded, validate=True), 2_000_001)
+    if not inflater.eof or len(data) > 2_000_000:
+        raise Unavailable()
+    return json.loads(data)
 
 
 def main():
-    targets = json.loads(sys.argv[1])
-    previous = json.loads(sys.argv[2]) if len(sys.argv) > 2 else None
-    state = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
-    include_archived = len(sys.argv) > 4 and sys.argv[4] == "true"
-    api = None
     try:
-        api = API()
-        # Service restart/address changes cannot reuse another hub's shell IDs.
-        identity = api.identity
-        if state.get("identity") == identity:
-            api.shell_cache = state.get("shells")
-            api.archive_metrics_cache = state.get("archiveMetrics") or {}
-        result = follow(api, targets, previous, include_archived=include_archived)
-        shells = getattr(api, "shell_cache", None)
-        result["state"] = {"identity": identity,
-                           "shells": shells if shells and len(shells["items"]) <= 512 else None,
-                           "archiveMetrics": getattr(api, "archive_metrics_cache", {}) if include_archived else None}
+        started = time.monotonic()
+        request = json.loads("".join(sys.argv[1:]))
+        api = API(started + 19)
+        if request.get("action") == "move":
+            move_session(api, request["sessionID"], request["category"])
+            result = {"ok": True}
+        else:
+            if request.get("state"):
+                request["state"] = unpack_state(request["state"])
+            result = follow(api, request, started)
+            result["state"] = pack_state(result["state"])
     except Exception:
-        # A failed stream must not erase cached counts or disclose credentials,
-        # prompts, URLs or raw event payloads. Retry is backed off by the caller.
-        try:
-            if api is None:
-                raise Unavailable()
-            api.deadline = time.monotonic() + 3
-            snapshot, background = collect_panel(api, targets, include_archived)
-        except Exception:
-            snapshot = {t["address"]: {"title": t["title"], "error": "OpenCode event bridge is unavailable"} for t in targets}
-            background = None
-        result = packet(snapshot, None, False, "unavailable", background=background,
-                        archive_available=getattr(api, "archive_available", False) if background is not None else False)
-    result["serviceIdentity"] = getattr(api, "identity", None)
-    print(json.dumps(result, ensure_ascii=False))
+        # Never send exception text, registration details, auth, or raw bodies.
+        result = {"ok": False}
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 
 const src = fs.readFileSync(new URL("../mods/trin-agents/metrics.js", import.meta.url), "utf8");
-const { formatTokens, formatActiveTime, modelLabel, activeTime, WorkingClock } = await import(`data:text/javascript,${encodeURIComponent(src)}`);
+const { formatTokens, formatActiveTime, modelLabel, WorkingClock } = await import(`data:text/javascript,${encodeURIComponent(src)}`);
 
 test("context tokens use compact units with exact values left to tooltips", () => {
   assert.equal(formatTokens(272000), "272k");
@@ -32,74 +32,68 @@ test("model labels retain family and version", () => {
   assert.equal(modelLabel(null), "—");
 });
 
-test("live clock advances only for ready and fresh data", () => {
-  const meta = { durationReady: true, durationMs: 10000, durationRunning: true, durationAt: 1000 };
-  assert.equal(activeTime(meta, 5000), 14000);
-  assert.equal(activeTime({ ...meta, stale: true }, 5000), 10000);
-  assert.equal(activeTime({ ...meta, durationStale: true }, 5000), 10000);
-  assert.equal(activeTime({ ...meta, durationReady: false }, 5000), null);
-});
-
-const agent = { address: "t1", title: "Task", status: "working" };
-const history = { sessionID: "ses_1", durationReady: true, durationMs: 10000, durationRunning: false };
+const agent = { id: "local/ses_1", title: "Task", status: "working" };
+const history = { durationReady: true, durationMs: 10000 };
+const sample = (clock, when, row = agent, meta = history) => clock.sync([{ ...row, metrics: { meta } }], when);
 
 test("working counts every second even with no open assistant step", () => {
   const clock = new WorkingClock();
   for (let second = 0; second <= 5; second++) {
-    clock.sync([agent], () => history, second * 1000);
-    assert.equal(clock.value("t1"), 10000 + second * 1000);
+    sample(clock, second * 1000);
+    assert.equal(clock.value(agent.id), 10000 + second * 1000);
   }
 });
 
 test("stale SSE, timing errors and lower snapshots cannot freeze or rewind working time", () => {
   const clock = new WorkingClock();
-  clock.sync([agent], () => history, 0);
-  clock.sync([agent], () => ({ ...history, durationMs: 5000, stale: true, durationStale: true }), 2000);
-  assert.equal(clock.value("t1"), 12000);
-  clock.sync([agent], () => ({ durationError: "unavailable" }), 5000);
-  assert.equal(clock.value("t1"), 15000);
-  clock.sync([agent], () => null, 10000);
-  assert.equal(clock.value("t1"), 20000);
+  sample(clock, 0);
+  sample(clock, 2000, agent, { ...history, durationMs: 5000, stale: true });
+  assert.equal(clock.value(agent.id), 12000);
+  sample(clock, 5000, agent, { durationError: "unavailable" });
+  assert.equal(clock.value(agent.id), 15000);
+  sample(clock, 10000, agent, null);
+  assert.equal(clock.value(agent.id), 20000);
 });
 
 test("loading history never stops the locally observed working clock", () => {
   const clock = new WorkingClock();
-  clock.sync([agent], () => null, 0);
-  assert.equal(clock.value("t1"), 0);
-  clock.sync([agent], () => ({ durationReady: false }), 3000);
-  assert.equal(clock.value("t1"), 3000);
-  clock.sync([agent], () => history, 4000);
-  assert.equal(clock.value("t1"), 10000);
-  clock.sync([agent], () => history, 5000);
-  assert.equal(clock.value("t1"), 11000);
+  sample(clock, 0, agent, null);
+  assert.equal(clock.value(agent.id), 0);
+  sample(clock, 3000, agent, { durationReady: false });
+  assert.equal(clock.value(agent.id), 3000);
+  sample(clock, 4000);
+  assert.equal(clock.value(agent.id), 10000);
+  sample(clock, 5000);
+  assert.equal(clock.value(agent.id), 11000);
 });
 
 test("idle and blocked stop, then working resumes without counting the idle gap", () => {
   const clock = new WorkingClock();
-  clock.sync([agent], () => history, 0);
-  clock.sync([{ ...agent, status: "idle" }], () => history, 2000);
-  assert.equal(clock.value("t1"), 12000);
-  clock.sync([{ ...agent, status: "blocked" }], () => history, 100000);
-  assert.equal(clock.value("t1"), 12000);
-  clock.sync([agent], () => history, 200000);
-  clock.sync([agent], () => history, 201000);
-  assert.equal(clock.value("t1"), 13000);
+  sample(clock, 0);
+  sample(clock, 2000, { ...agent, status: "idle" });
+  assert.equal(clock.value(agent.id), 12000);
+  sample(clock, 100000, { ...agent, status: "blocked" });
+  assert.equal(clock.value(agent.id), 12000);
+  sample(clock, 200000);
+  sample(clock, 201000);
+  assert.equal(clock.value(agent.id), 13000);
 });
 
 test("a delayed render counts all elapsed working time, not just timer callbacks", () => {
   const clock = new WorkingClock();
-  clock.sync([agent], () => history, 0);
-  clock.sync([agent], () => history, 120000);
-  assert.equal(clock.value("t1"), 130000);
+  sample(clock, 0);
+  sample(clock, 120000);
+  assert.equal(clock.value(agent.id), 130000);
 });
 
-test("new session resets while rename of the same known session preserves time", () => {
+test("rename or reattachment preserves time; another session has its own clock", () => {
   const clock = new WorkingClock();
-  clock.sync([agent], () => history, 0);
-  clock.sync([{ ...agent, title: "Renamed" }], () => history, 2000);
-  assert.equal(clock.value("t1"), 12000);
-  clock.sync([agent], () => ({ ...history, sessionID: "ses_2", durationMs: 500 }), 3000);
-  assert.equal(clock.value("t1"), 500);
-  clock.sync([], () => null, 4000);
-  assert.equal(clock.value("t1"), null);
+  sample(clock, 0);
+  sample(clock, 2000, { ...agent, title: "Renamed", terminal: "other-pane" });
+  assert.equal(clock.value(agent.id), 12000);
+  sample(clock, 3000, { ...agent, id: "local/ses_2" }, { ...history, durationMs: 500 });
+  assert.equal(clock.value("local/ses_2"), 500);
+  assert.equal(clock.value(agent.id), null);
+  clock.sync([], 4000);
+  assert.equal(clock.value("local/ses_2"), null);
 });
