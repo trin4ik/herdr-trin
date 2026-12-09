@@ -381,11 +381,10 @@ func TestCredentialGenerationChangeDoesNotLeakCachedProfile(t *testing.T) {
 			}
 			mustCommit(t, s, okUpdate("sub", t0.Add(2*time.Minute), profResult(t0.Add(2*time.Minute), 12, account, prof(newID, pEmail2, "pro"))))
 			sub := getSub(t, s, "sub")
-			if provider == "codex" && !eqStr(sub.AccountEmail, pEmail2) {
-				t.Fatal("authenticated new Codex generation not confirmed")
-			}
-			if provider == "claude" && (sub.AccountEmail != nil || sub.Plan != nil) {
-				t.Fatal("opaque Claude token rebind must remain blocked")
+			// Same account, refreshed token: the new generation is confirmed
+			// (Codex by its usage response, Claude by the pinned account file).
+			if !eqStr(sub.AccountEmail, pEmail2) {
+				t.Fatalf("new %s token generation of the same account not confirmed", provider)
 			}
 		})
 	}

@@ -483,7 +483,7 @@ func (s *Store) Commit(u model.Update) error {
 		} else {
 			ns.Good = g
 			if p := u.Result.Profile; p != nil && (p.Identity != "" || p.Invalidated) {
-				if e.def.Provider == "codex" && old.Profile != nil && !old.Profile.Invalidated && p.Identity != old.Profile.Identity && sameCodexAccount(old.Profile.Identity, p.Identity) {
+				if rotatesTokens(e.def.Provider) && old.Profile != nil && !old.Profile.Invalidated && p.Identity != old.Profile.Identity && sameAccount(old.Profile.Identity, p.Identity) {
 					// A late response from the previous native token cannot replace
 					// the generation selected by VerifyProfileIdentity.
 				} else if current := ns.Profile; current != nil && (current.Invalidated || (current.Identity != "" && p.Identity != current.Identity)) {
@@ -586,9 +586,10 @@ func (s *Store) VerifyProfileIdentity(id, identity string, valid bool) error {
 	}
 	changed := valid && expected != "" && expected != actual
 	if changed {
-		if e.def.Provider == "codex" && sameCodexAccount(expected, actual) {
-			// Codex can re-confirm identity from the authenticated usage response.
-			// Hide the old profile immediately and select the new generation.
+		if rotatesTokens(e.def.Provider) && sameAccount(expected, actual) {
+			// A refreshed access token of the same account is a new generation,
+			// not a switch: hide the old profile and select the new generation,
+			// which the usage response (Codex) or the local profile (Claude) re-confirms.
 			ns.Profile = &model.Profile{Identity: actual}
 		} else {
 			ns.Profile = &model.Profile{Invalidated: true}
@@ -606,9 +607,19 @@ func (s *Store) VerifyProfileIdentity(id, identity string, valid bool) error {
 	return nil
 }
 
-func sameCodexAccount(a, b string) bool {
+// rotatesTokens names providers whose native identity is "<account>.<access token>"
+// and whose access token is refreshed by its own CLI.
+func rotatesTokens(provider string) bool {
+	return provider == "codex" || provider == "claude"
+}
+
+// sameAccount compares the account part of two native identities, ignoring the
+// access-token generation. Claude prefixes the account hash with "claude:".
+func sameAccount(a, b string) bool {
 	accountA, _, hasA := strings.Cut(a, ".")
 	accountB, _, hasB := strings.Cut(b, ".")
+	accountA = strings.TrimPrefix(accountA, "claude:")
+	accountB = strings.TrimPrefix(accountB, "claude:")
 	return hasA && hasB && len(accountA) == 64 && accountA == accountB
 }
 
