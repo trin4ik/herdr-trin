@@ -87,3 +87,35 @@ test("ready machine polls each provider separately; absent provider sleeps and r
   for (const call of calls) call.resolve({ code: 0, stdout: "{}" });
   await Promise.all(tasks);
 });
+
+test("a request that never settles is dropped at the deadline and when the machine reconnects", async () => {
+  const { calls, timers, tasks, snapshots, cx, feed, ready, bindings, tick } = setup([providers[0]]);
+  feed.sync(ready, bindings, cx);
+  await tick();
+  assert.equal(calls.length, 1);
+  // exec never answers: the deadline fails the request and the job retries.
+  const deadline = timers.find(timer => timer.delay === 25000 && !timer.canceled);
+  deadline.callback(cx);
+  await tick();
+  assert.equal(timers.at(-1).delay, 1000);
+  timers.at(-1).callback(cx);
+  await tick();
+  assert.equal(calls.length, 2);
+  // The connection drops mid-request and comes back; the hung request must not
+  // keep the job, so a fresh one starts at once.
+  feed.sync([], bindings, cx);
+  await tick();
+  assert.equal(feed.jobs.size, 0);
+  feed.sync(ready, bindings, cx);
+  await tick();
+  assert.equal(calls.length, 3);
+  calls[2].resolve({ code: 0, stdout: '{"ok":true,"sessions":[{"id":"ses_back"}]}' });
+  await tick();
+  assert.deepEqual([...snapshots.at(-1)].map(s => s.id), ["ses_back"]);
+  calls[1].resolve({ code: 0, stdout: '{"ok":true,"sessions":[{"id":"ses_late"}]}' });
+  await tick();
+  assert.deepEqual([...feed.snapshots.get("remote")].map(s => s.id), ["ses_back"]);
+  feed.close();
+  for (const call of calls) call.resolve({ code: 0, stdout: "{}" });
+  await Promise.all(tasks);
+});

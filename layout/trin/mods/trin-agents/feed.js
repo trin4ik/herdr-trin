@@ -5,6 +5,10 @@ import { providers } from "./providers/index.js";
 const scripts = new Map();
 const jobKey = (machine, provider) => JSON.stringify([machine, provider]);
 const MISSING_DELAY = 10 * 60 * 1000;
+// exec's own timeout is 20 s, but a request to a machine whose connection drops
+// mid-call may never settle. Without this the job would wait on it forever and
+// the provider's sessions would vanish until the mod is reloaded.
+const REQUEST_DEADLINE = 25000;
 
 export async function bridgeRequest(machine, provider, request) {
   const path = provider.bridge;
@@ -87,8 +91,8 @@ export class SessionFeed {
         const { generation } = job;
         let delay;
         try {
-          const packet = await bridgeRequest(machine, provider, { state: job.packet?.state,
-            attached: this.attachments.get(key) ?? [], folders: this.folders.get(machine) ?? [] });
+          const packet = await this.request(job, cx, bridgeRequest(machine, provider, { state: job.packet?.state,
+            attached: this.attachments.get(key) ?? [], folders: this.folders.get(machine) ?? [] }));
           if (generation !== job.generation) continue;
           failures = 0;
           if (packet.available === false) {
@@ -116,6 +120,20 @@ export class SessionFeed {
     } finally {
       this.jobs.delete(key);
     }
+  }
+
+  // Settles at the deadline or when sync/close moves the job on, whichever is first.
+  request(job, cx, pending) {
+    return new Promise((resolve, reject) => {
+      let wake = null;
+      const settle = () => {
+        timer.cancel();
+        if (job.wake === wake) job.wake = null;
+      };
+      const timer = cx.timer.after(REQUEST_DEADLINE, () => { settle(); reject(Error("Session bridge timed out")); });
+      wake = job.wake = () => { settle(); reject(Error("Session feed moved on")); };
+      pending.then(value => { settle(); resolve(value); }, error => { settle(); reject(error); });
+    });
   }
 
   close() {
