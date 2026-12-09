@@ -104,21 +104,11 @@ func parseAntigravityCLIUsage(body []byte, observed time.Time) ([]model.Quota, e
 			}
 			seen[id] = true
 
-			reset, _ := asString(bucket["reset_time"])
-			resetTime, err := time.Parse(time.RFC3339, reset)
-			if err != nil {
-				return nil, fail(CodeInvalidResponse)
-			}
-			resetAt := tptr(resetTime)
-			fraction := 1.0
-			if resetTime.Equal(time.Unix(0, 0)) {
-				resetAt = nil // The CLI reports epoch zero for an unused window.
-			} else {
-				var ok bool
-				fraction, ok = asNumber(bucket["remaining_fraction"])
-				if !ok || fraction < 0 || fraction > 1 {
-					return nil, fail(CodeInvalidResponse)
-				}
+			fraction, resetAt, ok := antigravityCLIBucket(bucket)
+			if !ok {
+				// One unreadable bucket must not hide the others.
+				log.Printf("Antigravity CLI usage: skipped malformed bucket %q", id)
+				continue
 			}
 			// The allowlisted ID determines both the pool and its cadence.
 			quota, priority := mapGoogleBucket(id, "", "", "", fraction, resetAt, observed)
@@ -134,4 +124,24 @@ func parseAntigravityCLIUsage(body []byte, observed time.Time) ([]model.Quota, e
 		quotas[i] = item.quota
 	}
 	return quotas, nil
+}
+
+// antigravityCLIBucket reads one allowlisted bucket. An unused window comes
+// either with epoch zero as reset_time (and a meaningless fraction) or with no
+// reset_time at all and its real fraction.
+func antigravityCLIBucket(bucket map[string]json.RawMessage) (float64, *time.Time, bool) {
+	fraction, hasFraction := asNumber(bucket["remaining_fraction"])
+	validFraction := hasFraction && fraction >= 0 && fraction <= 1
+	reset, _ := asString(bucket["reset_time"])
+	if reset == "" {
+		return fraction, nil, validFraction
+	}
+	resetTime, err := time.Parse(time.RFC3339, reset)
+	if err != nil {
+		return 0, nil, false
+	}
+	if resetTime.Equal(time.Unix(0, 0)) {
+		return 1, nil, true
+	}
+	return fraction, tptr(resetTime), validFraction
 }

@@ -140,4 +140,26 @@ func TestParseAntigravityCLIUsage(t *testing.T) {
 	if err != nil || len(quotas) != 1 || quotas[0].Window.ResetAt != nil || *quotas[0].RemainingPercent != 100 {
 		t.Fatalf("got %+v, %v; want only unused Gemini window", quotas, err)
 	}
+
+	// An expired third-party window comes without reset_time; Gemini must still show.
+	const gemini = `{"id":"gemini-weekly","remaining_fraction":0.92,"reset_time":"2030-01-07T00:00:00Z"}`
+	const noReset = `{"id":"3p-5h","window":"5h","remaining_fraction":1}`
+	quotas, err = parseAntigravityCLIUsage(body(gemini+","+noReset+","+badReset), fakeNow)
+	if err != nil || len(quotas) != 2 {
+		t.Fatalf("got %+v, %v; want Gemini weekly and 3p 5h", quotas, err)
+	}
+	for _, q := range quotas {
+		switch q.ID {
+		case "gemini_weekly":
+			if q.Window.ResetAt == nil || *q.RemainingPercent != 92 {
+				t.Fatalf("gemini weekly: %+v", q)
+			}
+		case "3p_5h":
+			if q.Window.ResetAt != nil || *q.RemainingPercent != 100 {
+				t.Fatalf("3p 5h: %+v", q)
+			}
+		default:
+			t.Fatalf("unexpected quota %q", q.ID)
+		}
+	}
 }
