@@ -39,6 +39,17 @@ class API:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_missing_service_file_is_an_outage_once_opencode_has_run_here(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as home, patch.dict("os.environ", {"XDG_STATE_HOME": home}), \
+                patch.object(bridge.shutil, "which", return_value=None):
+            with self.assertRaises(bridge.NotInstalled):
+                bridge.API(time.monotonic() + 1)
+            # A hub restart removes service.json; opencode is not on exec's PATH.
+            (Path(home) / "opencode").mkdir()
+            with self.assertRaises(FileNotFoundError):
+                bridge.API(time.monotonic() + 1)
+
     def test_sse_filters_deltas_and_background_metrics_and_handles_split_frames(self):
         data = 'data: {"type":"session.renamed",\ndata: "data":{"sessionID":"ses_a","title":"Ё"}}\r\n\r\n'.encode()
         parser = bridge.SSE()

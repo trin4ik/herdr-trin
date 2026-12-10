@@ -60,7 +60,10 @@ class API:
         try:
             info = json.loads((state / "opencode/service.json").read_text())
         except FileNotFoundError:
-            if not shutil.which("opencode"):
+            # The hub deletes service.json while it restarts, and Herdr's exec
+            # PATH may lack ~/.opencode/bin: only a machine where OpenCode never
+            # ran is "not installed"; anything else is a short outage to retry.
+            if not (state / "opencode").is_dir() and not shutil.which("opencode"):
                 raise NotInstalled()
             raise
         self.url = info["url"].rstrip("/")
