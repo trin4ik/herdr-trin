@@ -23,3 +23,22 @@ export function moveSession(rows, order, source, target, after) {
   let i = 0;
   return [...new Set([...order, ...visible])].map(id => showing.has(id) ? moved[i++] : id);
 }
+
+const ORDER_LIMIT = 400;
+
+// A session gets a fixed place, at the end, the first time it shows up; after
+// that only a drag moves it. Without this, sessions missing from the saved
+// order fell back to recency and jumped on every message.
+export function withNewSessions(order, rows) {
+  const known = new Set(order);
+  const added = rows.map(row => row.id).filter(id => !known.has(id) && known.add(id));
+  if (!added.length) return order;
+  let next = [...order, ...added];
+  if (next.length > ORDER_LIMIT) {
+    // Forget the oldest entries that are not on screen.
+    const showing = new Set(rows.map(row => row.id));
+    let excess = next.length - ORDER_LIMIT;
+    next = next.filter(id => showing.has(id) || excess-- <= 0);
+  }
+  return next;
+}

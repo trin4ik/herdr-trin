@@ -9,7 +9,7 @@ import { buildSessions, LISTS, openingSpace, PendingOpens, projectFor, sameProje
 import { bridgeRequest, SessionFeed } from "./feed.js";
 import { WorkingClock } from "./metrics.js";
 import { modelDescription, spaceAvatar, statusIndicator, sessionDetails } from "./appearance.js";
-import { parseOrder, orderedSessions, moveSession } from "./order.js";
+import { parseOrder, orderedSessions, moveSession, withNewSessions } from "./order.js";
 
 const ORDER_KEY = "sessions.order";
 const DRAG_THRESHOLD = 4;
@@ -204,6 +204,11 @@ export default class Agents extends View {
   }
 
   updateRows(cx) {
+    const placed = withNewSessions(this.order, this.data);
+    if (placed !== this.order) {
+      this.order = placed;
+      localStorage.setItem(ORDER_KEY, JSON.stringify(placed));
+    }
     this.rows = orderedSessions(this.data.filter(row => row.list === this.list), this.order);
     if (this.drag && !this.rows.some(row => row.id === this.drag.id)) this.drag = null;
     const order = this.rows.map(row => row.terminal?.address).filter(Boolean);
