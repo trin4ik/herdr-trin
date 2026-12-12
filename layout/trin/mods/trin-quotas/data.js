@@ -82,6 +82,16 @@ function normalizeQuota(q) {
     scope: typeof q.scope === "string" ? q.scope.slice(0, 80) : null };
 }
 
+// /v1/insights -> "subscription/window" -> [unix seconds, used percent] points.
+export function normalizeHistory(payload) {
+  const history = new Map();
+  if (payload?.schema_version !== 1 || !Array.isArray(payload.subscriptions)) return history;
+  for (const s of payload.subscriptions) for (const q of Array.isArray(s?.quotas) ? s.quotas : []) {
+    if (Array.isArray(q?.points)) history.set(`${s.id}/${q.id}`, q.points.filter(p => Array.isArray(p) && validAmount(p[0]) && validPercent(p[1])));
+  }
+  return history;
+}
+
 export function normalizeSnapshot(payload) {
   if (payload?.schema_version !== 1 || !date(payload.generated_at) || !Array.isArray(payload.subscriptions)) {
     throw new Error("Неподдерживаемый ответ сервиса квот (ожидается schema_version: 1)");

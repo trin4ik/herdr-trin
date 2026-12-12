@@ -19,6 +19,7 @@
 - Retry-After/backoff/cooldown и last-good переживают restart. GET клиента не
   вызывает upstream polling. Не выдавать stale за fresh, unknown за ноль.
 - Страница `internal/httpapi/web` — статика без сборки и внешних загрузок, строгий CSP:
-  без inline-скриптов и атрибутов style. Прогноз — чистые функции в `forecast.js` с тестами.
+  без inline-скриптов и атрибутов style. Прогноз — чистые функции в `forecast.js` с тестами;
+  его точная копия — `layout/trin/mods/trin-quotas/forecast.js`, менять оба вместе.
 - Все тесты offline через fake HTTP/files/temp dirs, без реальных credentials.
 - Документировать ограничения macOS Keychain, Docker networking и token expiry.

@@ -12,7 +12,7 @@ const packet = () => structuredClone(fixture);
 const scope = { ...data };
 vm.runInNewContext(read("monitor.js").replace(/^import .*;\n/gm, "").replaceAll("export ", "") + "\nthis.Monitor = QuotaMonitor;", scope);
 const transport = {};
-vm.runInNewContext(read("transport.js").replace(/^import .*;\n/gm, "").replaceAll("export ", "") + "\nthis.parse = parseResponse; this.url = quotaURL; this.request = requestQuotas;", transport);
+vm.runInNewContext(read("transport.js").replace(/^import .*;\n/gm, "").replaceAll("export ", "") + "\nthis.parse = parseResponse; this.url = quotaURL; this.request = requestQuotas; this.history = requestHistory;", transport);
 function cx() {
   return { tasks: [], notifications: 0, spawn(fn) { this.tasks.push(fn(this)); }, notify() { this.notifications++; } };
 }
@@ -84,6 +84,10 @@ test("public transport is local by default and rejects plaintext remote/secret U
   assert.ok(!args.includes("--location"));
   await transport.request("https://quota.example.com/v1/quotas");
   assert.equal(args[args.indexOf("--proto") + 1], "=https");
+  assert.equal(args.at(-1), "https://quota.example.com/v1/quotas");
+  await transport.history("https://quota.example.com/v1/quotas");
+  assert.equal(args.at(-1), "https://quota.example.com/v1/insights");
+  await assert.rejects(async () => transport.history("http://example.com/v1/quotas"));
 });
 test("one in-flight request and closed views cannot publish or reconnect", async () => {
   let release, calls = 0;
@@ -160,7 +164,7 @@ test("actual view lifecycle requests immediately, registers a minute timer and c
     checking: () => false, localStorage: { getItem: () => null },
     shared: () => null,
     nextCommand: () => new Promise(() => {}),
-    requestQuotas: async () => { requests++; return packet(); } };
+    requestQuotas: async () => { requests++; return packet(); }, requestHistory: async () => null };
   vm.runInNewContext(read("main.js").replace(/^import .*;\n/gm, "").replace("export default class", "class") + "\nthis.Panel = Quotas;", context);
   const panel = new context.Panel(), c = cx();
   c.timer = { every(ms, callback) { assert.equal(ms, 60000); timer = callback; } };
@@ -188,7 +192,7 @@ test("private endpoint changes replace the cache and reject late replies from th
     checking: () => false, localStorage: { getItem: () => null },
     shared: () => endpoint, setShared: (_key, value) => { endpoint = value; }, quotaURL: transport.url,
     nextCommand: () => new Promise(resolve => { command = resolve; }),
-    requestQuotas: value => { requested = value; return new Promise(resolve => { release = resolve; pending.push(resolve); }); } };
+    requestHistory: async () => null, requestQuotas: value => { requested = value; return new Promise(resolve => { release = resolve; pending.push(resolve); }); } };
   vm.runInNewContext(read("main.js").replace(/^import .*;\n/gm, "").replace("export default class", "class") + "\nthis.Panel = Quotas;", context);
   const panel = new context.Panel(), c = cx();
   c.timer = { every() {} };
@@ -217,4 +221,18 @@ test("normalizer preserves a reported start time and leaves absent start unknown
   const snapshot = data.normalizeSnapshot(p);
   assert.equal(snapshot.subscriptions[0].windows[0].startedAt, "2026-11-03T10:00:00Z");
   assert.equal(snapshot.subscriptions[1].windows[0].startedAt, null);
+});
+
+test("window history joins by subscription and window, survives a failed refresh and is never required", async () => {
+  const p = packet(), [first] = p.subscriptions, key = first.quotas[0].id;
+  const history = { schema_version: 1, subscriptions: [{ id: first.id, quotas: [{ id: key, points: [[100, 1], [200, 250], "bad", [300, 2]] }] }] };
+  let fail = false;
+  const m = new scope.Monitor(async () => packet(), async () => { if (fail) throw new Error("HTTP 404"); return history; });
+  const c = cx(), window = () => m.subscriptions.find(s => s.id === first.id).windows.find(w => w.id === key);
+  await refresh(m, c);
+  assert.equal(JSON.stringify(window().history), "[[100,1],[300,2]]");
+  fail = true; await refresh(m, c);
+  assert.equal(window().history.length, 2);
+  assert.equal(m.error, null, "an older service without /v1/insights still shows quotas");
+  assert.equal(data.normalizeHistory({ schema_version: 2, subscriptions: [] }).size, 0);
 });

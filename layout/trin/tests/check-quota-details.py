@@ -13,7 +13,7 @@ mod = tests.parent / "mods/trin-quotas"
 payload = json.loads((tests / "fixtures/quota-v1.json").read_text())
 with tempfile.TemporaryDirectory(prefix="quota-profile-check-", dir=args.temp_root) as directory:
     package = Path(directory)
-    for name in ["details.js", "metrics.js", "data.js"]:
+    for name in ["details.js", "metrics.js", "data.js", "forecast.js", "risk.js", "bar.js"]:
         (package / name).write_text((mod / name).read_text())
     for index in range(len(payload["subscriptions"])):
         for mode in ["profile", "missing", "small"]:

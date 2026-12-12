@@ -1,10 +1,12 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import { theme, layout, nextCommand, shared, setShared, checking } from "herdr";
-import { usage, compactPercent, primaryWindow, quotaColor, hasWarning, balanceText } from "./metrics.js";
+import { usage, compactPercent, primaryWindow, hasWarning, balanceText, windowTitle } from "./metrics.js";
 import { QuotaMonitor, REFRESH_MS } from "./monitor.js";
-import { requestQuotas, quotaURL } from "./transport.js";
+import { requestQuotas, requestHistory, quotaURL } from "./transport.js";
 import { quotaDetails } from "./details.js";
+import { risk, hiddenRisk, toneColor, VERDICTS } from "./risk.js";
+import { quotaBar } from "./bar.js";
 import { parseOrder, orderedSubscriptions, moveSubscription } from "./order.js";
 
 const ORDER_KEY = "subscriptions.order";
@@ -28,7 +30,8 @@ export default class Quotas extends View {
     this.drag = null;
     this.order = parseOrder(localStorage.getItem(ORDER_KEY));
     this.defaultEndpoint = props?.endpoint;
-    this.makeMonitor = () => new QuotaMonitor(() => requestQuotas(shared("trin.quotas.endpoint") ?? this.defaultEndpoint));
+    const endpoint = () => shared("trin.quotas.endpoint") ?? this.defaultEndpoint;
+    this.makeMonitor = () => new QuotaMonitor(() => requestQuotas(endpoint()), () => requestHistory(endpoint()));
     this.monitor = this.makeMonitor();
     if (checking()) return;
     this.monitor.refresh(cx);
@@ -170,11 +173,6 @@ export default class Quotas extends View {
       .child(subscription.name[0]?.toUpperCase() ?? "?");
   }
 
-  meter(t, value) {
-    return div().flex_1().min_w(0).h(6).rounded(3).bg(t.hover).overflow_hidden()
-      .when(value != null && value > 0, el => el.child(div().h(6).w(`${value}%`).rounded(3).bg(quotaColor(t, value)).opacity(0.75)));
-  }
-
   providerIcon(subscription, t, size = 16) {
     return div().relative().size(size).flex_none().child(this.mark(subscription, t, size))
       .when(Boolean(this.monitor.error || hasWarning(subscription, new Date().toISOString())), el => el.child(div().id(`quota-${subscription.id}-error`)
@@ -182,15 +180,19 @@ export default class Quotas extends View {
   }
 
   row(subscription, t, narrow) {
-    const value = usage(primaryWindow(subscription));
+    const now = new Date().toISOString(), primary = primaryWindow(subscription), value = usage(primary);
+    const a = primary ? risk(primary, subscription, now) : null, hidden = hiddenRisk(subscription, now);
+    const color = value != null && ["warn", "bad"].includes(a.tone) ? toneColor(t, a.tone) : t.foreground;
     // A pay-as-you-go subscription has no percentage: it shows its balance.
     const text = value != null ? compactPercent(value) : balanceText(subscription.balances?.[0]);
     if (narrow) {
       return v_flex().id(`quota-${subscription.id}`).h(34).flex_none().items_center().justify_center().gap(2)
-        .child(this.providerIcon(subscription, t, 22))
+        .child(this.providerIcon(subscription, t, 22)
+          .when(Boolean(hidden), el => el.child(div().id(`quota-${subscription.id}-hidden`)
+            .absolute().bottom(-1).right(-2).size(5).rounded(3).bg(toneColor(t, hidden.tone)))))
         .child(div().id(`quota-${subscription.id}-usage`).h(10).line_height("10px").flex_none()
           .text_size(9.5).font_medium().font_family("JetBrains Mono")
-          .text_color(value != null && value >= 60 ? quotaColor(t, value) : t.foreground)
+          .text_color(color)
           .child(text));
     }
 
@@ -198,9 +200,12 @@ export default class Quotas extends View {
       .child(this.providerIcon(subscription, t).mr(12))
       .when(Boolean(subscription.displayName), el => el.child(
         div().w(68).mr(8).flex_none().truncate().text_size(10.5).text_color(t.muted).child(subscription.displayName)))
-      .child(this.meter(t, value).mr(12))
+      .child(quotaBar(t, a, 6).flex_1().mr(12))
+      .when(Boolean(hidden), el => el.child(div().id(`quota-${subscription.id}-hidden`).flex_none().mr(8).text_size(10).font_medium()
+        .text_color(toneColor(t, hidden.tone)).tooltip(`${windowTitle(hidden.window)}: ${VERDICTS[risk(hidden.window, subscription, now).state].toLowerCase()}`)
+        .child(hidden.label)))
       .child(div().id(`quota-${subscription.id}-usage`).flex_none().text_right().font_family("JetBrains Mono").text_size(11)
-        .text_color(value != null && value >= 60 ? quotaColor(t, value) : t.foreground).child(text));
+        .text_color(color).child(text));
   }
 
   render() {

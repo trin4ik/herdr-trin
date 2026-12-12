@@ -108,10 +108,6 @@ export function primaryWindow(subscription) {
     ?? subscription.windows[0];
 }
 
-export function quotaColor(t, value) {
-  return value == null ? t.dim : value >= 90 ? t.ansi1 : value >= 60 ? t.ansi3 : t.ansi2;
-}
-
 // A passed reset never fabricates renewed quota: wait for the collector snapshot.
 export function resetLabel(resetsAt, now) {
   if (!resetsAt) return "↻ —";

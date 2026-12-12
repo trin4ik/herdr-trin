@@ -1,19 +1,21 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { usage, remaining, percent, primaryWindow, quotaColor, hasWarning, resetLabel, updatedLabel, planLabel, isCounter, counterRows, windowTitle, unlimited, formatTokens } from "./metrics.js";
+import { usage, remaining, percent, primaryWindow, hasWarning, resetLabel, updatedLabel, planLabel, isCounter, counterRows, windowTitle, unlimited, formatTokens } from "./metrics.js";
+import { risk, riskRows, toneColor, VERDICTS } from "./risk.js";
+import { quotaBar } from "./bar.js";
 
 // The height budget uses the same fixed line heights/padding as the builders.
 // Scroll owns overflow; individual windows and 4px tracks must never shrink.
 const HEADER = 64, FOOTER = 77, MAX_HEIGHT = 600;
 const expired = (window, now) => Boolean(window.resetsAt && Date.parse(window.resetsAt) <= Date.parse(now));
 const separator = (subscription, index) => index < subscription.windows.length - 1 || Boolean(subscription.balances?.length);
-const windowHeight = (window, now, divided) => {
+const windowHeight = (window, subscription, now, divided) => {
   // A counter window is a short list of absolute values, not a bar.
   if (isCounter(window)) {
     const rows = counterRows(window).length;
     return 46 + rows * 16 + Math.max(0, rows - 1) * 4 + (divided ? 1 : 0);
   }
-  return 136 + (window.usage ? 20 : 0) + (expired(window, now) ? 20 : 0) + (divided ? 1 : 0);
+  return 136 + riskRows(risk(window, subscription, now), now).length * 20 + (window.usage ? 20 : 0) + (expired(window, now) ? 20 : 0) + (divided ? 1 : 0);
 };
 const warningMessage = (subscription, monitor, now) => monitor.error?.message || subscription.error?.message
   || (hasWarning(subscription, now) ? "Данные могут быть устаревшими" : null);
@@ -21,7 +23,7 @@ const warningMessage = (subscription, monitor, now) => monitor.error?.message ||
 export function detailsHeight(subscription, monitor = {}, viewportHeight, now = new Date().toISOString()) {
   const balances = subscription.balances?.length ?? 0;
   const content = subscription.windows.length
-    ? subscription.windows.reduce((height, window, index) => height + windowHeight(window, now, separator(subscription, index)), 0)
+    ? subscription.windows.reduce((height, window, index) => height + windowHeight(window, subscription, now, separator(subscription, index)), 0)
     : 56;
   const balanceHeight = balances ? 24 + balances * 20 + (balances - 1) * 8 : 0;
   const cap = Number.isFinite(viewportHeight) && viewportHeight > 0
@@ -103,29 +105,33 @@ export function quotaDetails(subscription, monitor, t, icon, revealed, close, vi
           const value = usage(window), divided = separator(subscription, index);
           const title = windowTitle(window);
           const api = apiUsageRow(window.usage, now);
+          const a = risk(window, subscription, now), forecast = riskRows(a, now);
           if (isCounter(window)) {
             const rows = counterRows(window);
-            return v_flex().id(`quota-window-${subscription.id}-${window.id}`).h(windowHeight(window, now, divided)).flex_none().py(12).gap(6)
+            return v_flex().id(`quota-window-${subscription.id}-${window.id}`).h(windowHeight(window, subscription, now, divided)).flex_none().py(12).gap(6)
               .when(divided, el => el.border_b(1).border_color(t.border))
               .child(h_flex().h(16).flex_none().gap(8).items_center().line_height("16px")
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground).tooltip(title).child(title)))
               .child(v_flex().flex_none().gap(4)
                 .children(rows.map(([label, text]) => item(label, text))));
           }
-          return v_flex().id(`quota-window-${subscription.id}-${window.id}`).h(windowHeight(window, now, divided)).flex_none().py(12).gap(6)
+          return v_flex().id(`quota-window-${subscription.id}-${window.id}`).h(windowHeight(window, subscription, now, divided)).flex_none().py(12).gap(6)
             .when(divided, el => el.border_b(1).border_color(t.border))
             .child(h_flex().h(16).flex_none().gap(8).items_center().line_height("16px")
               .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground).tooltip(title).child(title))
-              .when(window === primary, el => el.child(div().text_size(9).text_color(t.dim).child("В строке"))))
+              .when(window === primary, el => el.child(div().flex_none().text_size(9).text_color(t.dim).child("В строке")))
+              .when(Boolean(VERDICTS[a.state]), el => el.child(div().id(`quota-verdict-${subscription.id}-${window.id}`).flex_none()
+                .text_size(10.5).font_medium().text_color(toneColor(t, a.tone)).child(VERDICTS[a.state]))))
             .child(h_flex().h(16).flex_none().items_center().justify_between().text_size(11).line_height("16px")
               .child(div().text_color(t.muted).child(unlimited(window) ? "Без лимита" : "Израсходовано"))
-              .child(div().font_family("JetBrains Mono").font_medium().text_color(value == null ? t.dim : quotaColor(t, value)).child(percent(value))))
-            .child(div().id(`quota-track-${subscription.id}-${window.id}`).h(4).flex_none().w_full().rounded(2).bg(t.hover).overflow_hidden()
-              .when(value != null && value > 0 && !unlimited(window), el => el.child(div().h(4).flex_none().w(`${value}%`).rounded(2).bg(quotaColor(t, value)).opacity(0.75))))
+              .child(div().font_family("JetBrains Mono").font_medium().text_color(value == null ? t.dim : toneColor(t, a.tone)).child(percent(value))))
+            // The mark sticks out by 2px; the gap gives them back to keep the height budget.
+            .child(quotaBar(t, a, 4, `quota-track-${subscription.id}-${window.id}`).w_full().my(-2))
             .child(h_flex().h(16).flex_none().justify_between().text_size(10.5).line_height("16px")
               .child(div().text_color(t.muted).child(unlimited(window) ? "Ограничение не действует" : `Осталось ${percent(remaining(window))}`))
               .child(div().text_color(t.dim).child(resetLabel(window.resetsAt, now))))
-            .child(v_flex().h(api ? 56 : 36).flex_none().gap(4)
+            .child(v_flex().h((api ? 56 : 36) + forecast.length * 20).flex_none().gap(4)
+              .children(forecast.map(([label, text, tooltip], i) => item(label, text, tooltip, i || a.tone === "ok" ? t.foreground : toneColor(t, a.tone))))
               .child(item("Начало", dateLabel(window.startedAt)))
               .child(item("Сброс", dateLabel(window.resetsAt)))
               .when(Boolean(api), el => el.child(item("По ценам API", api.value, api.tooltip, api.stale ? t.dim : t.foreground))))

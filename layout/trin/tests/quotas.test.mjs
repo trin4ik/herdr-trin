@@ -10,6 +10,8 @@ const read = file => fs.readFileSync(new URL(`../mods/trin-quotas/${file}`, impo
 const demo = await import("./fixtures/quota-demo.js");
 const metrics = await import(`data:text/javascript,${encodeURIComponent(read("metrics.js"))}`);
 const order = await import(`data:text/javascript,${encodeURIComponent(read("order.js"))}`);
+const risks = await import(`data:text/javascript,${encodeURIComponent(["forecast.js", "metrics.js", "risk.js"]
+  .map(file => read(file).replace(/^import .*;\n/gm, "").replace("const RANK = { bad", "const TONE_RANK = { bad").replaceAll("RANK[item.tone] > RANK[worst]", "TONE_RANK[item.tone] > TONE_RANK[worst]")).join("\n"))}`);
 const { subscriptions, DEMO_NOW } = demo;
 
 function native() {
@@ -45,18 +47,19 @@ function fixture(width = 268, viewportHeight, colors = {}, storage = new Map()) 
   const context = { View: class {}, div: native, svg: path => native().asset(path), h_flex: native, v_flex: native,
     Popover: { new: id => native().id(id) },
     theme: () => colors, layout: () => ({ id: "sidebar", size: { px: width } }),
-    QUOTA_URL: "http://127.0.0.1:8098/v1/quotas", ...metrics, ...order,
+    QUOTA_URL: "http://127.0.0.1:8098/v1/quotas", ...metrics, ...risks, ...order,
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => { storage.set(key, value); writes.push(value); } },
     checking: () => true, QuotaMonitor: class {} };
   if (viewportHeight != null) context.window = { viewport_size: () => ({ width: 800, height: viewportHeight }) };
   const source = read("main.js").replace(/^import .*;\n/gm, "").replace("export default class", "class");
+  vm.runInNewContext(read("bar.js").replace(/^import .*;\n/gm, "").replaceAll("export function", "function"), context);
   vm.runInNewContext(read("details.js").replace(/^import .*;\n/gm, "").replaceAll("export function", "function")
     + "\nthis.detailHelpers = { detailsHeight, balanceLabel, apiUsageRow };", context);
   vm.runInNewContext(source + "\nthis.Panel = Quotas;", context);
   const panel = new context.Panel();
   panel.init({}, cx);
   panel.monitor = { subscriptions, error: null, generatedAt: DEMO_NOW, fetchedAt: null, close() {} };
-  return { panel, cx, timers, storage, writes, detailHelpers: context.detailHelpers };
+  return { panel, cx, timers, storage, writes, detailHelpers: context.detailHelpers, quotaBar: context.quotaBar };
 }
 
 test("native demo preserves base windows/resets with one explicit red palette sample", () => {
@@ -164,13 +167,48 @@ test("HTTP error retains last-good values and identifies success and failure tim
   assert.ok(tip.includes("Месяц: расход 67% · осталось 33%"));
   assert.ok(tip.includes("могут быть устаревшими"));
 });
-test("usage color boundaries are green below 60, yellow from 60, muted red from 90", () => {
-  const theme = { dim: "unknown", ansi2: "green", ansi3: "yellow", ansi1: "red" };
-  for (const used of [0, 32, 59]) assert.equal(metrics.quotaColor(theme, used), "green");
-  for (const used of [60, 72, 89]) assert.equal(metrics.quotaColor(theme, used), "yellow");
-  for (const used of [90, 94, 100]) assert.equal(metrics.quotaColor(theme, used), "red");
-  assert.equal(metrics.quotaColor(theme, null), "unknown");
+test("the mod and the quota-hub page share one forecast", () => {
+  const page = new URL("../../../quota-hub/internal/httpapi/web/forecast.js", import.meta.url);
+  assert.equal(read("forecast.js"), fs.readFileSync(page, "utf8"), "copy forecast.js from quota-hub/internal/httpapi/web");
 });
+
+const HOUR = 3600e3, DAY = 24 * HOUR, NOW = Date.parse(DEMO_NOW), iso = at => new Date(at).toISOString();
+const palette = { dim: "dim", ansi1: "red", ansi2: "green", ansi3: "yellow", foreground: "ink" };
+const quota = (id, seconds, usedPercent, passed, points) => ({ id, label: id, usedPercent, durationSeconds: seconds,
+  resetsAt: iso(NOW + (1 - passed) * seconds * 1000), history: points?.map(([ago, used]) => [(NOW - ago) / 1000, used]) ?? null });
+const account = (...windows) => ({ id: "a", provider: "openai", name: "A", observedAt: DEMO_NOW, primaryWindowId: windows[0].id, windows });
+// Rows read the clock themselves: give them windows of the present.
+const present = window => ({ ...window, resetsAt: iso(Date.parse(window.resetsAt) - NOW + Date.now()) });
+
+test("the forecast names a verdict, the moment it runs out and the pace that would last", () => {
+  const hot = quota("week", 604800, 80, 0.5, [[3.5 * DAY, 0], [DAY, 60], [0, 80]]), s = account(hot);
+  const a = risks.risk(hot, s, DEMO_NOW);
+  assert.deepEqual([risks.VERDICTS[a.state], risks.toneColor(palette, a.tone)], ["Не хватит", "red"]);
+  assert.deepEqual(risks.riskRows(a, DEMO_NOW).map(row => row.slice(0, 2)), [
+    ["Кончится", "чт 13:00 · за 2д 12ч до сброса"], ["Темп", "20% в день · можно 5.7%"]]);
+  const calm = quota("week", 604800, 30, 0.5), b = risks.risk(calm, account(calm), DEMO_NOW);
+  assert.deepEqual([b.state, risks.riskRows(b, DEMO_NOW)[0][1]], ["enough", "≈ 60%"]);
+});
+test("points recorded before the current window never count as its pace", () => {
+  const w = quota("5h", 18000, 30, 0.5, [[10 * HOUR, 0], [6 * HOUR, 95]]);
+  assert.equal(risks.risk(w, account(w), DEMO_NOW).points.length, 0);
+});
+test("windows without a length or with a passed reset get no invented forecast", () => {
+  for (const w of [{ ...quota("x", 604800, 50, 0.5), durationSeconds: null }, quota("week", 604800, 50, 1.1)]) {
+    assert.deepEqual(risks.riskRows(risks.risk(w, account(w), DEMO_NOW), DEMO_NOW), []);
+  }
+});
+test("a row reveals a worse window it does not draw, in both sidebar widths", () => {
+  const short = present(quota("5h", 18000, 10, 0.5)), week = present(quota("week", 604800, 80, 0.5));
+  const live = (...windows) => ({ ...account(...windows), observedAt: iso(Date.now()) }), s = live(short, week);
+  for (const narrow of [false, true]) {
+    const mark = list => byID(fixture(narrow ? 44 : 268, undefined, palette).panel.row(list, palette, narrow), "quota-a-hidden");
+    assert.ok(mark(s));
+    if (!narrow) { assert.equal(text(mark(s)), "нед"); assert.equal(mark(s).attrs.text_color[0], "red"); }
+    assert.equal(mark(live(week, short)), undefined, "the drawn window already shows the worst state");
+  }
+});
+
 test("compact percentages are whole numbers without changing precise tooltip values", () => {
   assert.equal(metrics.compactPercent(47.62), "48%");
   assert.equal(metrics.compactPercent(0.06), "0%");
@@ -179,9 +217,14 @@ test("compact percentages are whole numbers without changing precise tooltip val
   assert.equal(metrics.percent(0.06), "0.06%");
 });
 test("empty and full meters mean zero and exhausted usage, with explicit balanced spacing", () => {
-  const { panel } = fixture();
-  assert.equal(panel.meter({}, 0).childNodes.length, 0);
-  assert.equal(panel.meter({}, 100).childNodes[0].attrs.w[0], "100%");
+  const { panel, quotaBar } = fixture();
+  const track = used => { const w = quota("week", 604800, used, 0.5); return quotaBar({}, risks.risk(w, account(w), DEMO_NOW), 6).childNodes; };
+  assert.equal(track(0)[0].childNodes.length, 0);
+  assert.equal(track(100)[0].childNodes[0].attrs.w[0], "100%");
+  assert.equal(track(100).length, 1, "a spent window needs no time mark");
+  const [bar, mark] = track(30);
+  assert.deepEqual(bar.childNodes.map(el => el.attrs.w[0]), ["60%", "30%"]);
+  assert.equal(mark.attrs.left[0], "50%");
   const value = metrics.usage({ usedPercent: 59.5 });
   assert.equal(value + metrics.remaining({ usedPercent: 59.5 }), 100);
   const row = byID(panel.render(), "quota-ollama-personal");
@@ -628,6 +671,17 @@ test("API-price detail row covers ordinary, unpriced, partial and stale estimate
   assert.equal(stale.stale, true);
   assert.match(stale.tooltip, /данные учёта устарели/);
   assert.equal(apiUsageRow({ ...usage, costUSD: null, calls: null }, now).value, "— · — выз.");
+});
+test("the detail card explains the forecast within its height budget", () => {
+  const s = { ...account(present(quota("week", 604800, 80, 0.5))), observedAt: iso(Date.now()) };
+  const { panel, cx, timers, detailHelpers } = fixture(268, undefined, palette);
+  panel.monitor.subscriptions = [s];
+  panel.setOpen(s.id, true, cx); timers[0].callback(cx);
+  const section = byID(panel.render(), "quota-window-a-week");
+  assert.equal(text(byID(section, "quota-verdict-a-week")), "Не хватит");
+  assert.match(text(section), /Кончится.*до сброса.*Темп/);
+  assert.equal(section.attrs.h[0], 136 + 2 * 20);
+  assert.equal(detailHelpers.detailsHeight(s), 64 + 77 + 2 + 136 + 40);
 });
 test("API-price row adds exactly 20px to bar details, uses dim for stale, never appears in counters", () => {
   const { panel, detailHelpers, cx, timers } = fixture(268, undefined, { dim: "dim", foreground: "ink" });

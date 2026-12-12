@@ -22,8 +22,10 @@ export function parseResponse(result) {
   try { return JSON.parse(body); } catch { throw new Error("Сервис квот вернул некорректный JSON"); }
 }
 
-export async function requestQuotas(endpoint = QUOTA_URL) {
-  const url = quotaURL(endpoint);
+export const requestQuotas = (endpoint = QUOTA_URL) => getJSON(quotaURL(endpoint));
+export const requestHistory = (endpoint = QUOTA_URL) => getJSON(quotaURL(endpoint).replace(/quotas$/, "insights"));
+
+async function getJSON(url) {
   // The installed native fetch has no timeout/AbortSignal API. curl is bounded
   // below Herdr's 30s exec limit; no shell interpolation, auth or provider URLs.
   return parseResponse(await exec("curl", ["--disable", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "15",
