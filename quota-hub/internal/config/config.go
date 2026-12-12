@@ -376,8 +376,9 @@ func (c Config) spec(entry Subscription) (collectors.Spec, error) {
 		if s.IntegrationID == "" {
 			s.IntegrationID = collectors.OpenCodeConsoleIntegration
 		}
-		if s.IntegrationID != collectors.OpenCodeConsoleIntegration {
-			return s, errors.New("opencode console requires integration_id opencode")
+		// The Go API key has its own integration in OpenCode; both reach the same meters.
+		if s.IntegrationID != collectors.OpenCodeConsoleIntegration && s.IntegrationID != collectors.OpenCodeGoIntegration {
+			return s, errors.New("opencode console requires integration_id opencode or opencode-go")
 		}
 		if s.ObservedFile != "" || entry.ObserveInterval != "" || entry.ClaudeFallback != nil {
 			return s, errors.New("opencode Go uses only remote usage; remove legacy observed_file/observe_interval/fallback")

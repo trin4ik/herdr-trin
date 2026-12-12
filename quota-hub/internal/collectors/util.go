@@ -70,6 +70,7 @@ const (
 	EndpointGoogleLoadCodeAssist = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 
 	OpenCodeConsoleIntegration   = "opencode"
+	OpenCodeGoIntegration        = "opencode-go"
 	GoogleAntigravityIntegration = "google"
 
 	KimiGlobalIntegration = "kimi-code-plan-global"

@@ -43,6 +43,10 @@ func TestOpenCodeGoRemoteOnlyMigration(t *testing.T) {
 	if err != nil || len(ss) != 1 {
 		t.Fatalf("Go spec: %+v %v", ss, err)
 	}
+	c.Subscriptions[0].IntegrationID = "opencode-go" // The Go API key instead of a Console sign-in.
+	if key, err := c.Specs(); err != nil || key[0].IntegrationID != "opencode-go" || key[0].Product != ss[0].Product || key[0].Source != ss[0].Source {
+		t.Fatalf("%+v %v", key, err)
+	}
 	if ss[0].Product != "opencode_go" || ss[0].Source != "opencode_console" || ss[0].IntegrationID != "opencode" || ss[0].Interval != 5*time.Minute {
 		t.Fatalf("incorrect Go defaults: %+v", ss[0])
 	}

@@ -149,7 +149,8 @@ OAuth-запросов для этого источника и не требуе
 Подписка `provider: opencode`, product `opencode_go`, читает только платные
 метры Go (5ч/неделя/месяц), `GET https://opencode.ai/zen/go/v1/usage`. Кред — активная
 интеграция `opencode` локального сервиса OpenCode: session token или
-персональный API-ключ Console. Origin Console зашит в код и никогда не берётся
+персональный API-ключ Console. Если Go подключён отдельным ключом, укажите
+`integration_id: "opencode-go"` (по умолчанию `opencode`). Origin Console зашит в код и никогда не берётся
 из credential, поэтому кред не может перенаправить запрос квот.
 
 На машине сбора OpenCode должен быть залогинен в Console: `opencode auth login`
