@@ -49,6 +49,7 @@ type WindowReport struct {
 	Reset        time.Time  `json:"reset"`
 	Partial      bool       `json:"partial"`
 	Totals
+	ByModel []ModelTotal `json:"byModel,omitempty"`
 }
 
 type CurrentWindow struct {
@@ -249,7 +250,7 @@ func reportQuotaWindow(dir string, window QuotaWindow) (WindowReport, error) {
 	return WindowReport{
 		Subscription: window.Subscription, Quota: window.Quota, Provider: window.Provider, Providers: window.Providers,
 		Model: window.Model, Label: window.Label, Start: window.Start, Reset: window.Reset,
-		Partial: window.Start == nil, Totals: report.Totals,
+		Partial: window.Start == nil, Totals: report.Totals, ByModel: report.ByModel,
 	}, err
 }
 

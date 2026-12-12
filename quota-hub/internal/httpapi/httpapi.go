@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -49,9 +50,21 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var handler func(http.ResponseWriter)
 	protected := false
+	if r.URL.Path == "/" {
+		h.Set("Vary", "Accept")
+	}
 	switch r.URL.Path {
 	case "/", "/v1/quotas":
 		handler, protected = a.quotas, true
+		// A person opening the bare address wants the page; API clients keep JSON.
+		if r.URL.Path == "/" && strings.Contains(r.Header.Get("Accept"), "text/html") {
+			handler, protected = redirectToVisual, false
+		}
+	case "/v1/insights":
+		handler, protected = a.insights, true
+	case "/v1/visual", "/v1/visual/app.css", "/v1/visual/app.js", "/v1/visual/forecast.js", "/v1/visual/icons.js":
+		// Static shell without data: the page itself reads the protected endpoints.
+		handler = visual(path.Base(r.URL.Path))
 	case "/healthz":
 		handler = func(w http.ResponseWriter) { write(w, http.StatusOK, []byte(`{"status":"ok"}`)) }
 	case "/readyz":

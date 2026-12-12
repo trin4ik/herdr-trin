@@ -34,6 +34,8 @@ notice is retained at `docs/licenses/Lucide.txt`; brand logos are not Lucide ico
   OpenCode logo from https://opencode.ai/brand (not the Zen provider mark).
   Anomaly's trademark/brand usage rules apply; the root MIT grant does not
   grant trademark rights to this asset.
+- `quota-hub/internal/httpapi/web/icons.js`: path data of the same OpenAI,
+  Anthropic, Google, Ollama, Kimi and OpenCode marks, under the notices above.
 - Trademarks remain the property of their respective owners. No affiliation
   or endorsement is implied by their appearance in a quota dashboard.
 

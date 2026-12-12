@@ -140,6 +140,9 @@ type Store struct {
 	defs     []model.Definition
 	byID     map[string]*entry
 	clock    func() time.Time
+
+	samplesMu sync.Mutex
+	samples   map[string]*sampleCache
 }
 
 // ValidID reports whether id is usable as a file name: [a-z0-9][a-z0-9_-]{0,63}.

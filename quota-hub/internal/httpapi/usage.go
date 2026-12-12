@@ -32,10 +32,10 @@ func newUsageFile(paths []string) usageFile {
 	return usageFile{path: path}
 }
 
-// attach only changes the deep-copied HTTP snapshot, never persisted provider data.
-func (f *usageFile) attach(snapshot *model.Snapshot, now time.Time) {
+// current returns the loaded summary, or nil when the feature is off or broken.
+func (f *usageFile) current(now time.Time) *usage.Summary {
 	if f.path == "" {
-		return
+		return nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -44,29 +44,51 @@ func (f *usageFile) attach(snapshot *model.Snapshot, now time.Time) {
 			log.Print("quota-hub: local usage summary unavailable")
 			f.lastLog = now
 		}
+		return nil
+	}
+	return f.summary // Replaced wholesale on reload, never mutated in place.
+}
+
+// matchUsage finds the local ledger window of one quota instance.
+func matchUsage(summary *usage.Summary, subscription string, q *model.Quota) *usage.CurrentWindow {
+	if summary == nil || q.Window.ResetAt == nil {
+		return nil
+	}
+	for i := range summary.Current {
+		w := &summary.Current[i]
+		if w.Subscription == subscription && w.Quota == q.ID && !w.Reset.IsZero() && sameReset(w.Reset, *q.Window.ResetAt) {
+			return w
+		}
+	}
+	return nil
+}
+
+// sameReset tolerates the provider's reset_at jitter.
+func sameReset(a, b time.Time) bool {
+	delta := a.Sub(b)
+	return delta >= -120*time.Second && delta <= 120*time.Second
+}
+
+// attach only changes the deep-copied HTTP snapshot, never persisted provider data.
+func (f *usageFile) attach(snapshot *model.Snapshot, now time.Time) {
+	summary := f.current(now)
+	if summary == nil {
 		return
 	}
-	generated, _ := time.Parse(time.RFC3339, f.summary.GeneratedAt)
+	generated, _ := time.Parse(time.RFC3339, summary.GeneratedAt)
 	for si := range snapshot.Subscriptions {
 		sub := &snapshot.Subscriptions[si]
 		for qi := range sub.Quotas {
 			q := &sub.Quotas[qi]
-			if q.Window.ResetAt == nil {
+			current := matchUsage(summary, sub.ID, q)
+			if current == nil {
 				continue
 			}
-			for _, current := range f.summary.Current {
-				delta := current.Reset.Sub(*q.Window.ResetAt)
-				if current.Subscription != sub.ID || current.Quota != q.ID || current.Reset.IsZero() ||
-					delta < -120*time.Second || delta > 120*time.Second {
-					continue
-				}
-				q.Usage = &model.Usage{
-					Calls: current.Calls, CostUSD: current.USD, Unpriced: current.Unpriced, Partial: current.Partial,
-					InputTokens: current.Tokens.Input, OutputTokens: current.Tokens.Output,
-					ReasoningTokens: current.Tokens.Reasoning, CacheReadTokens: current.Tokens.CacheRead,
-					CacheWriteTokens: current.Tokens.CacheWrite, Since: current.Start, GeneratedAt: generated,
-				}
-				break
+			q.Usage = &model.Usage{
+				Calls: current.Calls, CostUSD: current.USD, Unpriced: current.Unpriced, Partial: current.Partial,
+				InputTokens: current.Tokens.Input, OutputTokens: current.Tokens.Output,
+				ReasoningTokens: current.Tokens.Reasoning, CacheReadTokens: current.Tokens.CacheRead,
+				CacheWriteTokens: current.Tokens.CacheWrite, Since: current.Start, GeneratedAt: generated,
 			}
 		}
 	}

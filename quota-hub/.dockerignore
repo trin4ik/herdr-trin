@@ -4,3 +4,5 @@
 !cmd/**/*.go
 !internal/
 !internal/**/*.go
+!internal/**/web/
+!internal/**/web/*

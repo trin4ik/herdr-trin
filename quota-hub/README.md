@@ -185,6 +185,16 @@ Product изменился: прежний ID с сохранённым state н
 не читаются; bridge продолжает обслуживать только Claude. Авторизация,
 история и настройки остальных подписок не удаляются.
 
+## Страница квот
+
+`/v1/visual` — тёмная страница для браузера: сводка по всем подпискам, прогноз
+«хватит ли до сброса», график каждого окна, прошлые окна и расход по моделям.
+Браузер с `/` попадает на неё сам. Файлы встроены в бинарник
+(`internal/httpapi/web`), сборки и внешних загрузок нет. Страница не отправляет
+Bearer, поэтому работает при `http_auth: none`. Разбивка по моделям появляется с
+`usage_summary_file` и `quota-usage` той же версии. Контракт данных и правила
+прогноза — [docs/quota-api.md](../docs/quota-api.md).
+
 ## Учёт токенов OpenCode
 
 Две части, общий каталог `~/.local/state/quota-usage/` (или `$XDG_STATE_HOME/quota-usage`):
@@ -302,6 +312,7 @@ Go 1.27+, Node для bridge tests. Из `quota-hub/`:
 go test -race ./...
 go vet ./...
 go run ./cmd/quota-hub -config configs/docker.json -check-config
+node --test internal/httpapi/webtest/*.test.mjs
 node --test tools/opencode-bridge/test/*.test.mjs
 node --test tools/opencode-usage-bridge/test/*.test.mjs
 python3 -m unittest discover -s scripts -p 'test_deploy.py'

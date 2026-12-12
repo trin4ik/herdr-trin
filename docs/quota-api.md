@@ -102,6 +102,29 @@ Remote только HTTPS без URL credentials/query. Транспорт не 
   null; stale boolean, status string. Provider error object: безопасные code,
   message, http_status. Не возвращать raw response, токены, paths или stack traces.
 
+## Страница и `/v1/insights`
+
+`GET /v1/visual` — HTML-страница для человека, читает `/v1/quotas` и `/v1/insights`
+раз в минуту. Сама оболочка открыта и данных не содержит; оба JSON защищены так же,
+как `/v1/quotas`, поэтому страница работает при `http_auth: none`. `GET /` с
+`Accept: text/html` перенаправляет на неё, иначе отдаёт прежний снимок.
+
+`GET /v1/insights` — история к текущему снимку, без обращений к провайдерам:
+`schema_version: 1`, `generated_at`, `usage_generated_at` (null без учёта токенов) и
+`subscriptions[].quotas[]` с теми же ID, что в `/v1/quotas`:
+
+- `points` — `[unix-секунды, used_percent]` текущего экземпляра окна, не больше ~400;
+- `previous` — до 40 прошлых экземпляров с расходом: `reset_at`, `first_seen_at`,
+  `last_seen_at`, `peak_percent`. Экземпляры различаются по reset с допуском ±120 секунд;
+  если провайдер сбросил окно раньше, `last_seen_at` заметно меньше `reset_at`;
+- `models` — optional расход по моделям из `byModel` сводки `quota-usage`: `provider`,
+  `model`, `calls`, `cost_usd`, `unpriced` и токены, как в `quota.usage`.
+
+Прогноз считает страница (`internal/httpapi/web/forecast.js`) по двум темпам:
+среднему с начала окна и недавнему (1/5 окна до суток, 1/7 окна длиннее). «Хватит» —
+оба укладываются в лимит, «Может не хватить» — только один, «Не хватит» — ни один.
+Прошедший reset не превращается в новую квоту: окно ждёт свежего снимка.
+
 ## Источники и окна
 
 - Claude Code: нативный usage-endpoint возвращает расширяемый массив `limits[]`

@@ -66,6 +66,9 @@ func TestQuotaInstances(t *testing.T) {
 		!first.Current[2].Partial || first.Current[2].Start != nil {
 		t.Fatalf("%+v", first.Current)
 	}
+	if len(first.Current[0].ByModel) != 2 || len(first.Current[1].ByModel) != 1 || *first.Current[1].ByModel[0].Model != "claude-fable-5-2" {
+		t.Fatalf("%+v", first.Current)
+	}
 	// Positive and negative jitter do not move the recorded boundary.
 	for _, offset := range []time.Duration{5 * time.Second, -5 * time.Second, 120 * time.Second, -120 * time.Second} {
 		mu.Lock()
