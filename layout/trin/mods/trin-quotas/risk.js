@@ -8,7 +8,6 @@ export const VERDICTS = {
   nearly: "Почти исчерпан", short: "Не хватит", risk: "Может не хватить", tight: "Впритык",
   early: "Только началось", untouched: "Свободно", enough: "Хватит", unmeasured: "",
 };
-const RANK = { idle: 0, ok: 1, warn: 2, bad: 3 };
 export const toneColor = (t, tone) => ({ bad: t.ansi1, warn: t.ansi3, ok: t.ansi2 })[tone] ?? t.dim;
 
 // Rows redraw on every hover; the forecast changes once a minute at most.
@@ -27,19 +26,11 @@ export function risk(window, subscription, now) {
   return result;
 }
 
-const shortName = ({ period, durationSeconds: seconds }) => period === "month" ? "мес" : period === "week" || seconds === 604800 ? "нед"
-  : period === "day" || seconds === 86400 ? "сут" : seconds > 0 && seconds % 3600 === 0 ? `${seconds / 3600}ч` : "др.";
-
-// The row draws one window. Another one in worse shape must not stay hidden.
+// The row draws one window. Another one that will not last must not stay hidden.
 export function hiddenRisk(subscription, now) {
   const primary = primaryWindow(subscription);
-  if (!primary) return null;
-  let worst = null, rank = Math.max(RANK.ok, RANK[risk(primary, subscription, now).tone]);
-  for (const window of subscription.windows) {
-    const { tone } = risk(window, subscription, now);
-    if (window !== primary && RANK[tone] > rank) { worst = { window, tone, label: shortName(window) }; rank = RANK[tone]; }
-  }
-  return worst;
+  if (!primary || risk(primary, subscription, now).tone === "bad") return null;
+  return subscription.windows.find(w => w !== primary && risk(w, subscription, now).tone === "bad") ?? null;
 }
 
 export function duration(ms) {

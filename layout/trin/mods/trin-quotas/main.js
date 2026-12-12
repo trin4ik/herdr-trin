@@ -176,20 +176,21 @@ export default class Quotas extends View {
   providerIcon(subscription, t, size = 16) {
     return div().relative().size(size).flex_none().child(this.mark(subscription, t, size))
       .when(Boolean(this.monitor.error || hasWarning(subscription, new Date().toISOString())), el => el.child(div().id(`quota-${subscription.id}-error`)
-        .absolute().top(-1).right(-2).size(5).rounded(3).bg(t.ansi3)));
+        .absolute().bottom(-1).right(-2).size(5).rounded(3).bg(t.ansi3)));
   }
 
   row(subscription, t, narrow) {
     const now = new Date().toISOString(), primary = primaryWindow(subscription), value = usage(primary);
     const a = primary ? risk(primary, subscription, now) : null, hidden = hiddenRisk(subscription, now);
+    const icon = size => this.providerIcon(subscription, t, size).when(Boolean(hidden), el => el
+      .tooltip(`${windowTitle(hidden)}: ${VERDICTS[risk(hidden, subscription, now).state].toLowerCase()}`)
+      .child(div().id(`quota-${subscription.id}-hidden`).absolute().top(-2).right(-3).size(6).rounded(3).bg(toneColor(t, "bad"))));
     const color = value != null && ["warn", "bad"].includes(a.tone) ? toneColor(t, a.tone) : t.foreground;
     // A pay-as-you-go subscription has no percentage: it shows its balance.
     const text = value != null ? compactPercent(value) : balanceText(subscription.balances?.[0]);
     if (narrow) {
       return v_flex().id(`quota-${subscription.id}`).h(34).flex_none().items_center().justify_center().gap(2)
-        .child(this.providerIcon(subscription, t, 22)
-          .when(Boolean(hidden), el => el.child(div().id(`quota-${subscription.id}-hidden`)
-            .absolute().bottom(-1).right(-2).size(5).rounded(3).bg(toneColor(t, hidden.tone)))))
+        .child(icon(22))
         .child(div().id(`quota-${subscription.id}-usage`).h(10).line_height("10px").flex_none()
           .text_size(9.5).font_medium().font_family("JetBrains Mono")
           .text_color(color)
@@ -197,13 +198,10 @@ export default class Quotas extends View {
     }
 
     return h_flex().id(`quota-${subscription.id}`).h(28).flex_none().px(16).min_w(0).items_center()
-      .child(this.providerIcon(subscription, t).mr(12))
+      .child(icon(16).mr(12))
       .when(Boolean(subscription.displayName), el => el.child(
         div().w(68).mr(8).flex_none().truncate().text_size(10.5).text_color(t.muted).child(subscription.displayName)))
       .child(quotaBar(t, a, 6).flex_1().mr(12))
-      .when(Boolean(hidden), el => el.child(div().id(`quota-${subscription.id}-hidden`).flex_none().mr(8).text_size(10).font_medium()
-        .text_color(toneColor(t, hidden.tone)).tooltip(`${windowTitle(hidden.window)}: ${VERDICTS[risk(hidden.window, subscription, now).state].toLowerCase()}`)
-        .child(hidden.label)))
       .child(div().id(`quota-${subscription.id}-usage`).flex_none().text_right().font_family("JetBrains Mono").text_size(11)
         .text_color(color).child(text));
   }

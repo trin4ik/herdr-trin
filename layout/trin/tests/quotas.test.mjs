@@ -204,7 +204,8 @@ test("a row reveals a worse window it does not draw, in both sidebar widths", ()
   for (const narrow of [false, true]) {
     const mark = list => byID(fixture(narrow ? 44 : 268, undefined, palette).panel.row(list, palette, narrow), "quota-a-hidden");
     assert.ok(mark(s));
-    if (!narrow) { assert.equal(text(mark(s)), "нед"); assert.equal(mark(s).attrs.text_color[0], "red"); }
+    assert.equal(mark(s).attrs.bg[0], "red");
+    assert.equal(mark(live(short, present(quota("week", 604800, 48, 0.5)))), undefined, "only a window that will not last gets the badge");
     assert.equal(mark(live(week, short)), undefined, "the drawn window already shows the worst state");
   }
 });
@@ -225,6 +226,9 @@ test("empty and full meters mean zero and exhausted usage, with explicit balance
   const [bar, mark] = track(30);
   assert.deepEqual(bar.childNodes.map(el => el.attrs.w[0]), ["60%", "30%"]);
   assert.equal(mark.attrs.left[0], "50%");
+  const colors = { ansi1: "red", ansi2: "green" }, hot = quota("week", 604800, 80, 0.5);
+  const fills = quotaBar(colors, risks.risk(hot, account(hot), DEMO_NOW), 6).childNodes[0].childNodes;
+  assert.deepEqual(fills.slice(-2).map(el => [el.attrs.w[0], el.attrs.bg[0]]), [["80%", "red"], ["50%", "green"]], "red only past the mark");
   const value = metrics.usage({ usedPercent: 59.5 });
   assert.equal(value + metrics.remaining({ usedPercent: 59.5 }), 100);
   const row = byID(panel.render(), "quota-ollama-personal");
